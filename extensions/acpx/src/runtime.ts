@@ -66,6 +66,7 @@ import {
   readRecordAgentCommand,
   readRecordCwd,
   readRecordResetOnNextEnsure,
+  readSessionRecordName,
   readOpenClawLeaseIdFromRecord,
   extractGeneratedWrapperPath,
   createResetAwareSessionStore,
@@ -144,6 +145,15 @@ async function readCodexWrapperStderrTail(params: {
   } catch {
     return "";
   }
+}
+
+function readRecordSessionResumeSupported(record: AcpLoadedSessionRecord): boolean | undefined {
+  if (!record) {
+    return undefined;
+  }
+  return Boolean(
+    record.agentCapabilities?.sessionCapabilities?.resume || record.agentCapabilities?.loadSession,
+  );
 }
 
 const OPENCLAW_BRIDGE_EXECUTABLE = "openclaw";
@@ -717,6 +727,13 @@ export class AcpxRuntime implements CompleteAcpRuntime {
         agentRegistry: this.agentRegistry,
       });
     const identity = readAcpxProcessLeaseIdentity(command);
+    const recordSessionKey = readSessionRecordName(record);
+    // Explicit one-shot resume projects the original OpenClaw key over a synthetic ACPX record.
+    // Lease ownership remains synthetic, so operation validation must accept that exact record key.
+    const leaseSessionKeys = new Set([
+      handle.sessionKey,
+      ...(recordSessionKey ? [recordSessionKey] : []),
+    ]);
     if (identity && this.processLeaseStore && this.gatewayInstanceId && this.wrapperRoot) {
       const lease = await this.processLeaseStore.load(identity.leaseId);
       if (identity.gatewayInstanceId !== this.gatewayInstanceId) {
@@ -728,7 +745,7 @@ export class AcpxRuntime implements CompleteAcpRuntime {
       if (
         lease &&
         (lease.gatewayInstanceId !== identity.gatewayInstanceId ||
-          lease.sessionKey !== resolveAcpxSessionResource(handle) ||
+          !leaseSessionKeys.has(lease.sessionKey) ||
           lease.wrapperRoot !== this.wrapperRoot)
       ) {
         throw new AcpRuntimeError(
@@ -1045,9 +1062,21 @@ export class AcpxRuntime implements CompleteAcpRuntime {
     const input = { ...logicalInput, sessionKey: resolveAcpxSessionResource(logicalInput) };
     const isCodexAcp =
       normalizeAgentName(input.agent) === CODEX_ACP_AGENT_ID && isCodexAcpCommand(command);
+    const explicitOneShotResume =
+      input.mode === "oneshot" && Boolean(input.resumeSessionId?.trim());
+    // ACPX one-shots use allow-new reconnect semantics and can retain pending state by session key.
+    // A unique persistent delegate record gives explicit OpenClaw one-shot resumes a fresh lease
+    // and ACPX's same-session-only contract; OpenClaw still owns and closes the result as one-shot.
+    const delegatedInput: OpenClawRuntimeEnsureInput = explicitOneShotResume
+      ? {
+          ...input,
+          sessionKey: `${input.sessionKey}:oneshot-resume:${randomUUID()}`,
+          mode: "persistent",
+        }
+      : input;
     const dropInheritedCodexMax =
       isCodexAcp && input.thinking === "max" && input.thinkingExplicit === false;
-    const effectiveInput = dropInheritedCodexMax ? { ...input } : input;
+    const effectiveInput = dropInheritedCodexMax ? { ...delegatedInput } : delegatedInput;
     if (dropInheritedCodexMax) {
       delete effectiveInput.thinking;
     }
@@ -1085,8 +1114,8 @@ export class AcpxRuntime implements CompleteAcpRuntime {
         ? appendCodexAcpConfigOverrides(command, codexModelOverride)
         : command;
     const reusableCommand = await this.readReusablePersistentSessionCommand({
-      sessionKey: input.sessionKey,
-      mode: input.mode,
+      sessionKey: ensureInput.sessionKey,
+      mode: ensureInput.mode,
       cwd: input.cwd,
       command: stableLaunchCommand,
       resumeSessionId: input.resumeSessionId,
@@ -1107,9 +1136,21 @@ export class AcpxRuntime implements CompleteAcpRuntime {
               : ensureDelegateSessionWithModelFallback(delegate, ensureInput),
         }),
     });
+    // The runtime record may be synthetic for explicit one-shot resumption, but
+    // callers retain the original OpenClaw session target and actor.
+    const openClawHandle = { ...handle, ...logicalTarget };
+    let sessionResumeSupported: boolean | undefined;
+    try {
+      sessionResumeSupported = readRecordSessionResumeSupported(
+        await this.sessionStore.load(handle.acpxRecordId ?? handle.sessionKey),
+      );
+    } catch {
+      // Capability observation is best-effort for a newly ensured session. Durable resume
+      // admission requires an explicit true later, so a read failure must remain unknown.
+    }
     return {
-      ...handle,
-      ...logicalTarget,
+      ...openClawHandle,
+      ...(sessionResumeSupported !== undefined ? { sessionResumeSupported } : {}),
       ...(appliedModel ? { appliedModel } : {}),
       ...(dropInheritedCodexMax ? { appliedThinking: { kind: "dropped" as const } } : {}),
     };
