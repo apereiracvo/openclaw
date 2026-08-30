@@ -201,6 +201,15 @@ function readRecordAgentPid(record: unknown): number | undefined {
   return numericPid && Number.isInteger(numericPid) && numericPid > 0 ? numericPid : undefined;
 }
 
+function readRecordSessionResumeSupported(record: AcpLoadedSessionRecord): boolean | undefined {
+  if (!record) {
+    return undefined;
+  }
+  return Boolean(
+    record.agentCapabilities?.sessionCapabilities?.resume || record.agentCapabilities?.loadSession,
+  );
+}
+
 function readOpenClawLeaseIdFromRecord(record: unknown): string | undefined {
   if (typeof record !== "object" || record === null) {
     return undefined;
@@ -1071,6 +1080,13 @@ export class AcpxRuntime implements CompleteAcpRuntime {
     const recordPid = readRecordAgentPid(record);
     const command = readRecordAgentCommand(record);
     const identity = readAcpxProcessLeaseIdentity(command);
+    const recordSessionKey = readSessionRecordName(record);
+    // Explicit one-shot resume projects the original OpenClaw key over a synthetic ACPX record.
+    // Lease ownership remains synthetic, so operation validation must accept that exact record key.
+    const leaseSessionKeys = new Set([
+      handle.sessionKey,
+      ...(recordSessionKey ? [recordSessionKey] : []),
+    ]);
     if (
       !command ||
       !isOpenClawLeaseAwareAcpxProcessCommand({
@@ -1097,7 +1113,9 @@ export class AcpxRuntime implements CompleteAcpRuntime {
         await processLeaseStore.save({
           leaseId: identity.leaseId,
           gatewayInstanceId: identity.gatewayInstanceId,
-          sessionKey: resolveAcpxSessionResource(handle),
+          // Explicit one-shot resumes use a synthetic ACPX record while exposing
+          // their logical OpenClaw key, so bind the lease to its record when known.
+          sessionKey: recordSessionKey ?? resolveAcpxSessionResource(handle),
           wrapperRoot,
           wrapperPath: extractGeneratedWrapperPath(command),
           rootPid: recordPid ?? 0,
@@ -1109,7 +1127,7 @@ export class AcpxRuntime implements CompleteAcpRuntime {
       }
       if (
         existing.gatewayInstanceId !== identity.gatewayInstanceId ||
-        existing.sessionKey !== resolveAcpxSessionResource(handle) ||
+        !leaseSessionKeys.has(existing.sessionKey) ||
         existing.wrapperRoot !== wrapperRoot
       ) {
         throw new AcpRuntimeError(
@@ -1428,9 +1446,21 @@ export class AcpxRuntime implements CompleteAcpRuntime {
     const input = { ...logicalInput, sessionKey: resolveAcpxSessionResource(logicalInput) };
     const isCodexAcp =
       normalizeAgentName(input.agent) === CODEX_ACP_AGENT_ID && isCodexAcpCommand(command);
+    const explicitOneShotResume =
+      input.mode === "oneshot" && Boolean(input.resumeSessionId?.trim());
+    // ACPX one-shots use allow-new reconnect semantics and can retain pending state by session key.
+    // A unique persistent delegate record gives explicit OpenClaw one-shot resumes a fresh lease
+    // and ACPX's same-session-only contract; OpenClaw still owns and closes the result as one-shot.
+    const delegatedInput: OpenClawRuntimeEnsureInput = explicitOneShotResume
+      ? {
+          ...input,
+          sessionKey: `${input.sessionKey}:oneshot-resume:${randomUUID()}`,
+          mode: "persistent",
+        }
+      : input;
     const dropInheritedCodexMax =
       isCodexAcp && input.thinking === "max" && input.thinkingExplicit === false;
-    const effectiveInput = dropInheritedCodexMax ? { ...input } : input;
+    const effectiveInput = dropInheritedCodexMax ? { ...delegatedInput } : delegatedInput;
     if (dropInheritedCodexMax) {
       delete effectiveInput.thinking;
     }
@@ -1468,8 +1498,8 @@ export class AcpxRuntime implements CompleteAcpRuntime {
         ? appendCodexAcpConfigOverrides(command, codexModelOverride)
         : command;
     const reusableCommand = await this.readReusablePersistentSessionCommand({
-      sessionKey: input.sessionKey,
-      mode: input.mode,
+      sessionKey: ensureInput.sessionKey,
+      mode: ensureInput.mode,
       cwd: input.cwd,
       command: stableLaunchCommand,
       resumeSessionId: input.resumeSessionId,
@@ -1490,9 +1520,21 @@ export class AcpxRuntime implements CompleteAcpRuntime {
               : ensureDelegateSessionWithModelFallback(delegate, ensureInput),
         }),
     });
+    // The runtime record may be synthetic for explicit one-shot resumption, but
+    // callers retain the original OpenClaw session target and actor.
+    const openClawHandle = { ...handle, ...logicalTarget };
+    let sessionResumeSupported: boolean | undefined;
+    try {
+      sessionResumeSupported = readRecordSessionResumeSupported(
+        await this.sessionStore.load(handle.acpxRecordId ?? handle.sessionKey),
+      );
+    } catch {
+      // Capability observation is best-effort for a newly ensured session. Durable resume
+      // admission requires an explicit true later, so a read failure must remain unknown.
+    }
     return {
-      ...handle,
-      ...logicalTarget,
+      ...openClawHandle,
+      ...(sessionResumeSupported !== undefined ? { sessionResumeSupported } : {}),
       ...(appliedModel ? { appliedModel } : {}),
       ...(dropInheritedCodexMax ? { appliedThinking: { kind: "dropped" as const } } : {}),
     };
