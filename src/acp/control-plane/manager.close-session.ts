@@ -82,7 +82,8 @@ export async function runManagerCloseSession(params: {
         sessionKey,
         agentId,
         meta,
-        isCurrentActor: params.isCurrentActor,
+isCurrentActor: params.isCurrentActor,
+        intent: "runtime-close",
       });
       if (!params.isCurrentActor()) {
         throw createSupersededActorError(sessionKey);

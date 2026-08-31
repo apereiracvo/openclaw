@@ -55,6 +55,7 @@ export async function runSetManagerSessionRuntimeMode(
     agentId: params.agentId,
     meta: resolvedMeta,
     isCurrentActor: params.isCurrentActor,
+    intent: "runtime-control",
   });
   const capabilities = await resolveManagerRuntimeCapabilities({ runtime, handle });
   if (!params.isCurrentActor()) {
@@ -114,6 +115,7 @@ export async function runSetManagerSessionConfigOption(
     agentId: params.agentId,
     meta: resolvedMeta,
     isCurrentActor: params.isCurrentActor,
+    intent: "runtime-control",
   });
   const inferredPatch = inferRuntimeOptionPatchFromConfigOption(params.key, params.value);
   const capabilities = await resolveManagerRuntimeCapabilities({
@@ -205,23 +207,28 @@ export async function runResetManagerSessionRuntimeOptions(
     sessionKey: params.sessionKey,
     agentId: params.agentId,
   });
-  requireReadySessionMeta(resolution);
-  const cached = params.runtimeHandles.get(params);
-  if (cached) {
-    await withAcpRuntimeErrorBoundary({
-      run: async () =>
-        await cached.runtime.close({
-          handle: cached.handle,
-          reason: "reset-runtime-options",
-        }),
-      fallbackCode: "ACP_TURN_FAILED",
-      fallbackMessage: "Could not reset ACP runtime options.",
-    });
-    if (!params.isCurrentActor()) {
-      throw createSupersededActorError(params.sessionKey);
-    }
-    params.runtimeHandles.clearIfHandleMatches({ ...params, handle: cached.handle });
+const resolvedMeta = requireReadySessionMeta(resolution);
+  const { runtime, handle } = await params.ensureRuntimeHandle({
+    cfg: params.cfg,
+    sessionKey: params.sessionKey,
+    agentId: params.agentId,
+    meta: resolvedMeta,
+    intent: "runtime-control",
+    isCurrentActor: params.isCurrentActor,
+  });
+  await withAcpRuntimeErrorBoundary({
+    run: async () =>
+      await runtime.close({
+        handle,
+        reason: "reset-runtime-options",
+      }),
+    fallbackCode: "ACP_TURN_FAILED",
+    fallbackMessage: "Could not reset ACP runtime options.",
+  });
+  if (!params.isCurrentActor()) {
+    throw createSupersededActorError(params.sessionKey);
   }
+  params.runtimeHandles.clear(params);
   await persistManagerRuntimeOptions({
     ...params,
     options: {},
