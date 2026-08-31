@@ -180,6 +180,12 @@ function createOpenClawTools(options?: {
     admissionId: string;
   }) => void;
   readAcpSessionMetaForEntry?: typeof readAcpSessionMetaForEntry;
+  isAcpChildSessionOwnedBy?: (params: {
+    childSessionKey: string;
+    callerOwnerKey: string;
+    callerAgentId?: string;
+    config?: OpenClawConfig;
+  }) => boolean;
 }) {
   // Sessions tests exercise the related tools as a small local bundle.
   const config = options?.config ?? TEST_CONFIG;
@@ -213,6 +219,7 @@ function createOpenClawTools(options?: {
       reserveAcpTurnAdmission: options?.reserveAcpTurnAdmission,
       releaseAcpTurnAdmission: options?.releaseAcpTurnAdmission,
       readAcpSessionMetaForEntry: options?.readAcpSessionMetaForEntry,
+      isAcpChildSessionOwnedBy: options?.isAcpChildSessionOwnedBy,
     }),
   ];
 }
@@ -2511,6 +2518,73 @@ describe("sessions tools", () => {
     expect(details.sessionKey).toBe(targetKey);
   });
 
+  it("sessions_send skips duplicate A2A delivery for waited parent-owned native subagents", async () => {
+    const calls: Array<{ method?: string; params?: unknown }> = [];
+    const requesterKey = "agent:main:discord:direct:parent";
+    const targetKey = "agent:main:subagent:child";
+    const dir = tempDirs.make("openclaw-native-subagent-store-");
+    await upsertSessionEntryCore(
+      {
+        agentId: "main",
+        sessionKey: targetKey,
+        storePath: path.join(dir, "agents", "main", "sessions", "sessions.json"),
+      },
+      {
+        sessionId: "child-session",
+        updatedAt: 1,
+        spawnedBy: requesterKey,
+      },
+    );
+    callGatewayMock.mockImplementation(async (opts: unknown) => {
+      const request = opts as { method?: string; params?: unknown };
+      calls.push(request);
+      if (request.method === "agent") {
+        return { runId: "run-child", status: "accepted", acceptedAt: 2000 };
+      }
+      if (request.method === "agent.wait") {
+        return {
+          runId: "run-child",
+          status: "ok",
+          terminalReply: { disposition: "visible", text: "child reply" },
+        };
+      }
+      return {};
+    });
+
+    const tool = getSessionTool("sessions_send", {
+      agentSessionKey: requesterKey,
+      agentChannel: "discord",
+      config: {
+        ...cloneTestConfig(),
+        session: { store: path.join(dir, "agents", "{agentId}", "sessions", "sessions.json") },
+      },
+      isAcpChildSessionOwnedBy: () => false,
+    });
+
+    const waited = await tool.execute("call-parent-owned-native-subagent", {
+      sessionKey: targetKey,
+      message: "ping",
+      timeoutSeconds: 1,
+    });
+
+    const waitedDetails = sessionsSendDetails(waited.details);
+    expect(waitedDetails.status).toBe("ok");
+    expect(waitedDetails.reply).toBe("child reply");
+    expect(waitedDetails.delivery?.status).toBe("skipped");
+    expect(waitedDetails.delivery?.mode).toBe("announce");
+    expect(countMatching(calls, (call) => call.method === "agent")).toBe(1);
+    const replyPromptAgentCalls = calls.filter(
+      (call) =>
+        call.method === "agent" &&
+        typeof (call.params as { extraSystemPrompt?: string })?.extraSystemPrompt === "string" &&
+        (call.params as { extraSystemPrompt?: string }).extraSystemPrompt?.includes(
+          "Agent-to-agent reply step",
+        ),
+    );
+    expect(replyPromptAgentCalls).toStrictEqual([]);
+    expect(calls.some((call) => call.method === "send")).toBe(false);
+  });
+
   it("sessions_send dispatches a verified completed parent-owned ACP one-shot and defers delivery to task completion", async () => {
     resetAcpActiveTurnsForTests();
     const calls: Array<{ method?: string; params?: unknown }> = [];
@@ -2770,6 +2844,50 @@ describe("sessions tools", () => {
     expect(callGatewayMock.mock.calls.some(([call]) => call.method === "agent")).toBe(false);
   });
 
+  it("sessions_send fails closed for its task-owned ACP child after production persistence removes embedded and durable metadata", async () => {
+    const requesterKey = "agent:main:discord:direct:task-owner";
+    const targetKey = "agent:main:subagent:task-owned-acp-child";
+    const ownershipLookups: Array<{
+      childSessionKey: string;
+      callerOwnerKey: string;
+      callerAgentId?: string;
+      config?: OpenClawConfig;
+    }> = [];
+    const tool = getSessionTool("sessions_send", {
+      agentSessionKey: requesterKey,
+      agentChannel: "discord",
+      readAcpSessionMetaForEntry: () => undefined,
+      isAcpChildSessionOwnedBy: (params) => {
+        ownershipLookups.push(params);
+        return params.childSessionKey === targetKey && params.callerOwnerKey === requesterKey;
+      },
+    });
+
+    const result = await tool.execute("call-task-owned-missing-meta", {
+      sessionKey: targetKey,
+      message: "continue",
+      timeoutSeconds: 15,
+    });
+
+    expect(sessionsSendDetails(result.details)).toMatchObject({
+      status: "error",
+      sessionKey: targetKey,
+    });
+    expect(sessionsSendDetails(result.details).error).toContain(
+      "authoritative durable ACP metadata is missing",
+    );
+    expect(ownershipLookups).toEqual([
+      {
+        childSessionKey: targetKey,
+        callerOwnerKey: requesterKey,
+        callerAgentId: "main",
+        config: TEST_CONFIG,
+      },
+    ]);
+    expect(callGatewayMock.mock.calls.some(([call]) => call.method === "chat.history")).toBe(false);
+    expect(callGatewayMock.mock.calls.some(([call]) => call.method === "agent")).toBe(false);
+  });
+
   it.each([
     { name: "missing durable metadata", meta: undefined },
     {
@@ -2879,11 +2997,10 @@ describe("sessions tools", () => {
     expect(callGatewayMock.mock.calls.some(([call]) => call.method === "agent")).toBe(false);
   });
 
-  it("sessions_send leaves unrelated authorized ACP senders on the existing A2A path", async () => {
+  it("sessions_send leaves an unrelated authorized sender on A2A when an ACP task belongs to another owner and metadata is absent", async () => {
     const ownerKey = "agent:main:discord:direct:owner";
     const requesterKey = "agent:main:discord:direct:peer";
     const targetKey = "agent:main:subagent:acp-child";
-    const unsupportedAcp = durableOneShotAcpMeta({}, { sessionResumeSupported: false });
     const dir = tempDirs.make("openclaw-acp-peer-store-");
     await upsertSessionEntryCore(
       {
@@ -2896,7 +3013,6 @@ describe("sessions tools", () => {
         updatedAt: 1,
         spawnedBy: ownerKey,
         parentSessionKey: ownerKey,
-        acp: unsupportedAcp,
       },
     );
     callGatewayMock.mockImplementation(async (opts: unknown) => {
@@ -2914,7 +3030,9 @@ describe("sessions tools", () => {
         session: { store: path.join(dir, "agents", "{agentId}", "sessions", "sessions.json") },
       },
       isAcpTurnActive: () => true,
-      readAcpSessionMetaForEntry: () => unsupportedAcp,
+      readAcpSessionMetaForEntry: () => undefined,
+      // Persisted ACP task ownership is caller-scoped, so the peer cannot see the owner's row.
+      isAcpChildSessionOwnedBy: ({ callerOwnerKey }) => callerOwnerKey === ownerKey,
     });
 
     const result = await tool.execute("call-unrelated-acp", {
