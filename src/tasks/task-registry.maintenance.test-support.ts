@@ -1,5 +1,6 @@
 import type { AcpSessionStoreEntry } from "../acp/runtime/session-meta.js";
 import type { SessionEntry } from "../config/sessions.js";
+import type { SessionAcpMeta } from "../config/sessions/types.js";
 import type { SessionBindingRecord } from "../infra/outbound/session-binding-service.js";
 import type { ParsedAgentSessionKey } from "../routing/session-key.js";
 import { collectCronHistoryOverflowTaskIds } from "./cron-history-retention.js";
@@ -14,15 +15,17 @@ export function createAcpSessionStoreEntry(params: {
   sessionKey: string;
   parentSessionKey: string;
   mode: "persistent" | "oneshot";
+  acpOverrides?: Partial<SessionAcpMeta>;
 }): AcpSessionStoreEntry {
-  const acp = {
+  const acp: SessionAcpMeta = {
     backend: "acpx",
     agent: "claude",
     runtimeSessionName: `${params.sessionKey}:runtime`,
     mode: params.mode,
     state: "idle",
     lastActivityAt: Date.now(),
-  } as const;
+    ...params.acpOverrides,
+  };
   return {
     cfg: {},
     storePath: "/tmp/openclaw-test-sessions.json",
@@ -201,6 +204,7 @@ export function configureTaskRegistryMaintenanceRuntimeForTest(params: {
   acpEntry?: AcpSessionStoreEntry;
   acpEntries?: AcpSessionStoreEntry[];
   listAcpSessionEntries?: () => Promise<AcpSessionStoreEntry[]>;
+  readAcpSessionEntry?: (params: { sessionKey: string }) => AcpSessionStoreEntry | null;
   hasActiveAcpTurn?: (sessionKey: string) => boolean;
   isBackgroundExecSessionActive?: (sessionId: string) => boolean;
   runtimeAuthoritative?: boolean;
@@ -213,6 +217,7 @@ export function configureTaskRegistryMaintenanceRuntimeForTest(params: {
     sessionKey: string;
     reason: string;
   }) => Promise<void>;
+  beforeSerializedAcpClose?: (sessionKey: string) => void;
   unbindSessionBindings?: (params: {
     targetSessionKey?: string;
     bindingId?: string;
@@ -230,9 +235,25 @@ export function configureTaskRegistryMaintenanceRuntimeForTest(params: {
   } satisfies AcpSessionStoreEntry;
   setTaskRegistryMaintenanceRuntimeForTests({
     listAcpSessionEntries: params.listAcpSessionEntries ?? (async () => params.acpEntries ?? []),
-    readAcpSessionEntry: () => params.acpEntry ?? emptyAcpEntry,
+    readAcpSessionEntry:
+      params.readAcpSessionEntry ??
+      (({ sessionKey }) =>
+        params.acpEntry ??
+        params.acpEntries?.find((entry) => entry.sessionKey === sessionKey) ??
+        emptyAcpEntry),
     listSessionBindingsBySession: () => params.sessionBindings ?? [],
-    loadCloseAcpSession: params.loadCloseAcpSession ?? (async () => params.closeAcpSession),
+    loadCloseAcpSession:
+      params.loadCloseAcpSession ??
+      (async () =>
+        params.closeAcpSession
+          ? async (input, revalidate) => {
+              params.beforeSerializedAcpClose?.(input.sessionKey);
+              if (revalidate && !revalidate()) {
+                return;
+              }
+              await params.closeAcpSession?.(input);
+            }
+          : undefined),
     unbindSessionBindings: params.unbindSessionBindings,
     listSessionEntries: () => [],
     resolveStorePath: () => "",
