@@ -550,6 +550,7 @@ function taskReferenceAt(task: TaskRecord): number {
   return task.lastEventAt ?? task.startedAt ?? task.createdAt;
 }
 
+
 function markTaskLost(
   task: TaskRecord,
   now: number,
