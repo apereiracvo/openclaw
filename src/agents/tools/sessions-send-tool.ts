@@ -8,6 +8,12 @@ import { isRequesterParentOfBackgroundAcpSession } from "@openclaw/acp-core/sess
 import { finiteSecondsToTimerSafeMilliseconds } from "@openclaw/normalization-core/number-coercion";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { Type } from "typebox";
+import {
+  isAcpTurnActive,
+  releaseAcpTurnAdmission,
+  reserveAcpTurnAdmission,
+} from "../../acp/control-plane/active-turns.js";
+import { resolveDurableAcpOneShotResume } from "../../acp/session-resume.js";
 import { readAcpSessionMetaForEntry } from "../../acp/runtime/session-meta-readonly.js";
 import { tryResolveLegacyCompatibilityAgentId } from "../../config/legacy.default-agent-owner.js";
 import { resolvePersistedSessionStoreOwnerForKey } from "../../config/sessions/session-store-owner.js";
@@ -319,6 +325,21 @@ export function createSessionsSendTool(opts?: {
   /** Backend-owned downstream operation id; never sourced from model arguments. */
   idempotencyKey?: string;
   signal?: AbortSignal;
+  /** Test seam for process-local ACP liveness. */
+  isAcpTurnActive?: (sessionKey: string) => boolean;
+  /** Test seams for process-local ACP follow-up admission. */
+  reserveAcpTurnAdmission?: (params: {
+    sessionKey: string;
+    ownerKey: string;
+    admissionId: string;
+  }) => boolean;
+  releaseAcpTurnAdmission?: (params: {
+    sessionKey: string;
+    ownerKey: string;
+    admissionId: string;
+  }) => void;
+  /** Test seam for durable ACP metadata read for the resolved target entry. */
+  readAcpSessionMetaForEntry?: typeof readAcpSessionMetaForEntry;
 }): AnyAgentTool {
   return {
     label: "Session Send",
@@ -872,7 +893,7 @@ export function createSessionsSendTool(opts?: {
             projection: "full",
           });
           const targetSessionEntry = targetSession.store[targetSession.canonicalKey];
-          const targetAcpMeta = readAcpSessionMetaForEntry({
+          const targetAcpMeta = (opts?.readAcpSessionMetaForEntry ?? readAcpSessionMetaForEntry)({
             sessionKey: targetSession.canonicalKey,
             agentId: targetSession.agentId,
             cfg,
@@ -901,6 +922,74 @@ export function createSessionsSendTool(opts?: {
                 : false;
             return watchRequested ? { watched } : {};
           };
+          // ACP background tasks already report to their parent through task completion.
+          const targetSessionEntryWithAcp = targetSessionEntry
+            ? { ...targetSessionEntry, acp: targetAcpMeta }
+            : targetSessionEntry;
+          const skipAcpA2AFlow = isRequesterParentOfBackgroundAcpSession(
+            targetSessionEntryWithAcp,
+            effectiveRequesterKey,
+          );
+          const isParentOwnedOneShot =
+            skipAcpA2AFlow &&
+            (targetAcpMeta?.mode === "oneshot" || targetSessionEntry?.acp?.mode === "oneshot");
+          let taskOwnsAcpFollowupDelivery = false;
+          let acpFollowupAdmissionHeld = false;
+          const acpFollowupAdmission = {
+            sessionKey: resolvedKey,
+            ownerKey: effectiveRequesterKey,
+            admissionId: idempotencyKey,
+          };
+          if (isParentOwnedOneShot) {
+            if ((opts?.isAcpTurnActive ?? isAcpTurnActive)(resolvedKey)) {
+              return jsonResult({
+                runId,
+                status: "error",
+                error:
+                  "Cannot continue this ACP one-shot while its current turn is active. Wait for task completion, then retry sessions_send.",
+                sessionKey: displayKey,
+              });
+            }
+            if (
+              !targetAcpMeta ||
+              (targetSessionEntry?.acp?.backend &&
+                targetSessionEntry.acp.backend !== targetAcpMeta.backend) ||
+              !resolveDurableAcpOneShotResume({
+                meta: targetAcpMeta,
+                backend: targetAcpMeta.backend,
+              })
+            ) {
+              return jsonResult({
+                runId,
+                status: "error",
+                error:
+                  "Cannot continue this ACP one-shot because it is not a verified completed resumable session. Legacy, unsupported, unresolved, and not-ready sessions must be replaced with a new ACP run.",
+                sessionKey: displayKey,
+              });
+            }
+            acpFollowupAdmissionHeld = (opts?.reserveAcpTurnAdmission ?? reserveAcpTurnAdmission)(
+              acpFollowupAdmission,
+            );
+            if (!acpFollowupAdmissionHeld) {
+              return jsonResult({
+                runId,
+                status: "error",
+                error:
+                  "Cannot continue this ACP one-shot while its current turn is active or another follow-up is being admitted. Wait for task completion, then retry sessions_send.",
+                sessionKey: displayKey,
+              });
+            }
+            taskOwnsAcpFollowupDelivery = true;
+          }
+
+          const releaseAcpFollowupAdmissionIfHeld = () => {
+            if (!acpFollowupAdmissionHeld) {
+              return;
+            }
+            (opts?.releaseAcpTurnAdmission ?? releaseAcpTurnAdmission)(acpFollowupAdmission);
+            acpFollowupAdmissionHeld = false;
+          };
+
           const agentMessageContext =
             requesterIsSubagent || targetIsSubagent
               ? undefined
@@ -978,17 +1067,9 @@ export function createSessionsSendTool(opts?: {
               callGateway: gatewayCall,
             });
           }
-          // ACP background tasks already report to their parent through task completion.
-          const targetSessionEntryWithAcp = targetSessionEntry
-            ? { ...targetSessionEntry, acp: targetAcpMeta }
-            : targetSessionEntry;
-          const skipTaskReplyFlow = isRequesterParentOfBackgroundAcpSession(
-            targetSessionEntryWithAcp,
-            effectiveRequesterKey,
-          );
           // Child reports, registered tasks, and exact-incarnation grants own their completion.
           const replyMode =
-            requesterIsSubagent || skipTaskReplyFlow || expectedSessionId
+            requesterIsSubagent || skipAcpA2AFlow || expectedSessionId
               ? undefined
               : targetIsSubagent && !isIsolatedCronRequester
                 ? "one-way"
@@ -1015,8 +1096,13 @@ export function createSessionsSendTool(opts?: {
               : {}),
           });
           if (!start.ok) {
+            releaseAcpFollowupAdmissionIfHeld();
             return start.result;
           }
+          // A successful Gateway admission hands the lease to the ACP manager. It
+          // consumes the matching backend-owned request id when marking the turn
+          // active, so there is no inactive/unreserved gap after dispatch.
+          acpFollowupAdmissionHeld = false;
           const acceptedTargetSessionKey = start.a2aSessionKey ?? resolvedKey;
           // Steering keeps its active owner; an inline child reply is already delivered.
           const delayedDelivery = {
@@ -1064,6 +1150,15 @@ export function createSessionsSendTool(opts?: {
           }
           runId = start.runId;
           const watchField = registerWatchIfRequested(acceptedTargetSessionKey);
+          if (taskOwnsAcpFollowupDelivery) {
+            return jsonResult({
+              runId,
+              status: "accepted",
+              sessionKey: displayKey,
+              delivery,
+              ...watchField,
+            });
+          }
           const startReplyFlow = ({
             reply,
             notifyRequesterOnWaitFailure = false,

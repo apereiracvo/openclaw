@@ -2,13 +2,17 @@
 import { resolveGlobalSingleton } from "../../shared/global-singleton.js";
 
 type AcpActiveTurnState = {
-  activeTurnKeys: Map<string, symbol>;
+  activeTurnKeys: Set<string>;
+  admissionsBySession: Map<string, unknown>;
 };
 
 const ACP_ACTIVE_TURN_STATE_KEY = Symbol.for("openclaw.acp.activeTurns");
 
 export function resetAcpActiveTurnsForTests(): void {
-  resolveGlobalSingleton<AcpActiveTurnState>(ACP_ACTIVE_TURN_STATE_KEY, () => ({
-    activeTurnKeys: new Map<string, symbol>(),
-  })).activeTurnKeys.clear();
+  const state = resolveGlobalSingleton<AcpActiveTurnState>(ACP_ACTIVE_TURN_STATE_KEY, () => ({
+    activeTurnKeys: new Set<string>(),
+    admissionsBySession: new Map(),
+  }));
+  state.activeTurnKeys.clear();
+  state.admissionsBySession.clear();
 }
