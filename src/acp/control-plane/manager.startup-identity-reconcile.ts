@@ -73,6 +73,7 @@ export async function runManagerStartupIdentityReconcile(params: {
           cfg: params.cfg,
           ...target,
           meta: resolution.meta,
+intent: "identity-reconciliation",
           isCurrentActor,
         });
         const reconciled = await params.reconcileRuntimeSessionIdentifiers({
