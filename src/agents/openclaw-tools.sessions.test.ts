@@ -5,7 +5,11 @@ import path from "node:path";
 import { Value } from "typebox/value";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
-import { clearAcpTurnActive, markAcpTurnActive } from "../acp/control-plane/active-turns.js";
+import {
+  clearAcpTurnActive,
+  isAcpTurnActive,
+  markAcpTurnActive,
+} from "../acp/control-plane/active-turns.js";
 import { resetAcpActiveTurnsForTests } from "../acp/control-plane/active-turns.test-support.js";
 import { readAcpSessionMetaForEntry } from "../acp/runtime/session-meta-readonly.js";
 import { configureExecutionDecisionWorkSink } from "../audit/execution-decision-work.js";
@@ -170,7 +174,7 @@ function createOpenClawTools(options?: {
   agentChannel?: string;
   sandboxed?: boolean;
   config?: OpenClawConfig;
-  isAcpTurnActive?: (sessionKey: string) => boolean;
+  isAcpTurnActive?: typeof isAcpTurnActive;
   reserveAcpTurnAdmission?: (
     params: { sessionKey: string; ownerKey: string; admissionId: string },
   ) => boolean;
