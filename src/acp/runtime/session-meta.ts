@@ -636,7 +636,7 @@ async function upsertAcpSessionMetaExclusive(
       if (persistedDatabaseSessionKey !== databaseSessionKey) {
         deleteAcpSessionMetaRow(database.db, databaseSessionKey);
       }
-if (
+      if (
         currentRowKey &&
         currentRowKey !== persistedDatabaseSessionKey &&
         !resolveLegacyFreeAcpSessionKey(currentRowKey)
