@@ -258,7 +258,7 @@ export async function runManagerTurn(params: {
     throw errorToRecord;
   };
 
-let acpTurnMarkedActive = false;
+  let acpTurnMarkedActive = false;
   // Liveness spans the whole task, not one attempt: mark once before the backend loop
   // (after the ready-meta check, so a pre-loop throw cannot leak it) and clear on every
   // runTurn exit, including unexpected retry/cleanup failures before terminal task writes.
@@ -617,7 +617,7 @@ let acpTurnMarkedActive = false;
               ? "ACP turn failed before completion."
               : "Could not initialize ACP session runtime.",
           });
-if (!params.isCurrentActor()) {
+          if (!params.isCurrentActor()) {
             throw createSupersededActorError(sessionKey);
           }
           retryFreshHandle =
@@ -667,7 +667,7 @@ if (!params.isCurrentActor()) {
           if (params.acceptedTurn.activeTurn === activeTurn) {
             params.acceptedTurn.activeTurn = undefined;
           }
-if (
+          if (
             !retryFreshHandle &&
             !skipPostTurnCleanup &&
             !finalReconciliationAttempted &&
@@ -675,7 +675,6 @@ if (
             handle &&
             meta &&
             params.isCurrentActor()
-          ) {
           ) {
             ({ handle, meta } = await params.reconcileRuntimeSessionIdentifiers({
               cfg: input.cfg,
