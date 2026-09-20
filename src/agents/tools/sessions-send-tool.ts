@@ -13,8 +13,8 @@ import {
   releaseAcpTurnAdmission,
   reserveAcpTurnAdmission,
 } from "../../acp/control-plane/active-turns.js";
-import { resolveDurableAcpOneShotResume } from "../../acp/session-resume.js";
 import { readAcpSessionMetaForEntry } from "../../acp/runtime/session-meta-readonly.js";
+import { resolveDurableAcpOneShotResume } from "../../acp/session-resume.js";
 import { tryResolveLegacyCompatibilityAgentId } from "../../config/legacy.default-agent-owner.js";
 import { resolvePersistedSessionStoreOwnerForKey } from "../../config/sessions/session-store-owner.js";
 import { parseSessionThreadInfo } from "../../config/sessions/thread-info.js";
@@ -925,7 +925,7 @@ export function createSessionsSendTool(opts?: {
                 : false;
             return watchRequested ? { watched } : {};
           };
-// ACP background tasks already report to their parent through task completion.
+          // ACP background tasks already report to their parent through task completion.
           const targetSessionEntryWithAcp = targetSessionEntry
             ? { ...targetSessionEntry, acp: targetAcpMeta }
             : targetSessionEntry;
