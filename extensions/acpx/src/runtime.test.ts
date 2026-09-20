@@ -30,10 +30,8 @@ import {
   AcpxRuntime,
   decodeAcpxRuntimeHandleState,
   testing,
-  type AcpSessionRecord,
   type AcpSessionStore,
 } from "./runtime.js";
-import { resolveAcpxSessionResource } from "./session-owner.js";
 import { ACPX_PROCESS_LEASE_MAX_ENTRIES } from "./state.js";
 
 type TestSessionStore = {
