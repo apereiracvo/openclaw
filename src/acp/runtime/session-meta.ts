@@ -25,6 +25,7 @@ import {
 } from "../../state/openclaw-state-db.js";
 import {
   acpSessionRowMatchesEntry,
+  type AcpSessionEntryBinding,
   type AcpSessionRow,
   type AcpSessionsTable,
   buildAcpDatabaseSessionKey,
@@ -318,8 +319,9 @@ export function repairAcpSessionMetaKeyForMigration(params: {
       deleteAcpSessionMetaRow(database.db, row.session_key);
       repaired = true;
     },
-    { database: params.database, env: params.env, path: params.databasePath },
+    { env: params.env, path: params.databasePath },
   );
+  return repaired;
 }
 
 function deleteAcpSessionMetaRow(db: DatabaseSync, sessionKey: string): void {
