@@ -24,7 +24,6 @@ import {
   upsertSessionEntryCore,
 } from "../config/sessions/session-accessor.js";
 import type { SessionAcpMeta } from "../config/sessions/types.js";
-import { readInProcessSubagentResume } from "../gateway/in-process-subagent-resume.js";
 import {
   drainSystemEventEntries,
   peekSystemEventEntries,
