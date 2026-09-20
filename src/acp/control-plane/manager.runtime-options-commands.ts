@@ -207,7 +207,7 @@ export async function runResetManagerSessionRuntimeOptions(
     sessionKey: params.sessionKey,
     agentId: params.agentId,
   });
-const resolvedMeta = requireReadySessionMeta(resolution);
+  const resolvedMeta = requireReadySessionMeta(resolution);
   const { runtime, handle } = await params.ensureRuntimeHandle({
     cfg: params.cfg,
     sessionKey: params.sessionKey,

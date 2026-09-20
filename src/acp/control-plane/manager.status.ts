@@ -3,9 +3,9 @@ import { resolveSessionIdentityFromMeta } from "@openclaw/acp-core/runtime/sessi
 import type { AcpRuntimeStatus } from "@openclaw/acp-core/runtime/types";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { withAcpRuntimeErrorBoundary } from "../runtime/errors.js";
+import { resolveDurableAcpOneShotResume } from "../session-resume.js";
 import { resolveManagerRuntimeCapabilities } from "./manager.runtime-controls.js";
 import { createSupersededActorError } from "./manager.runtime-handle-ensure.js";
-import { resolveDurableAcpOneShotResume } from "../session-resume.js";
 import type {
   AcpSessionStatus,
   EnsureManagerRuntimeHandle,
@@ -67,7 +67,7 @@ export async function runManagerGetSessionStatus(params: {
     sessionKey: params.sessionKey,
     agentId: params.agentId,
     meta: resolvedMeta,
-intent: "observation",
+    intent: "observation",
     isCurrentActor,
   });
   let handle = ensuredHandle;

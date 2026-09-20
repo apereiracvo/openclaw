@@ -212,7 +212,7 @@ export async function ensureManagerRuntimeHandle(params: {
         fallbackCode: "ACP_SESSION_INIT_FAILED",
         fallbackMessage: "Could not initialize ACP session runtime.",
       });
-// Explicit one-shot continuation is exact: never strip the requested id and retry fresh.
+      // Explicit one-shot continuation is exact: never strip the requested id and retry fresh.
       if (!isCurrentActor()) {
         throw acpError;
       }
@@ -299,7 +299,7 @@ export async function ensureManagerRuntimeHandle(params: {
     previousMeta.cwd !== nextMeta.cwd ||
     !runtimeOptionsEqual(previousMeta.runtimeOptions, nextMeta.runtimeOptions) ||
     hasLegacyAcpIdentityProjection(previousMeta);
-const mustFenceOneShotContinuation = oneShotResumeTarget !== undefined;
+  const mustFenceOneShotContinuation = oneShotResumeTarget !== undefined;
   let persistedMeta = nextMeta;
   if (shouldPersistMeta || mustFenceOneShotContinuation) {
     let continuationGenerationAccepted = false;

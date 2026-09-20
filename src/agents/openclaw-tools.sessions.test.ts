@@ -175,9 +175,11 @@ function createOpenClawTools(options?: {
   sandboxed?: boolean;
   config?: OpenClawConfig;
   isAcpTurnActive?: typeof isAcpTurnActive;
-  reserveAcpTurnAdmission?: (
-    params: { sessionKey: string; ownerKey: string; admissionId: string },
-  ) => boolean;
+  reserveAcpTurnAdmission?: (params: {
+    sessionKey: string;
+    ownerKey: string;
+    admissionId: string;
+  }) => boolean;
   releaseAcpTurnAdmission?: (params: {
     sessionKey: string;
     ownerKey: string;
