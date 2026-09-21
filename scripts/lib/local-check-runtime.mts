@@ -52,7 +52,7 @@ export function isLocalCheckEnabled(env: Env) {
   return raw !== "0" && raw !== "false";
 }
 
-function isCiLikeEnv(env: Env = process.env) {
+export function isCiLikeEnv(env: Env = process.env) {
   return env.CI === "true" || env.GITHUB_ACTIONS === "true";
 }
 

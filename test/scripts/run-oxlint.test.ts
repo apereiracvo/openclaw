@@ -18,6 +18,7 @@ import {
   runShard,
   selectCoreOxlintStripe,
   selectExtensionOxlintStripe,
+  shouldBoundSerialOxlintShards,
   shouldPrepareExtensionPackageBoundaryArtifactsForShards,
   shouldRunOxlintShardsSerial,
 } from "../../scripts/run-oxlint-shards.mts";
@@ -263,6 +264,42 @@ const PLUGIN_FIXTURE_DIRECTORIES = [
   "iota",
 ];
 
+const CORE_FIXTURE_DIRECTORIES = [
+  "agents",
+  "gateway",
+  "infra",
+  "channels",
+  "commands",
+  "sessions",
+  "media",
+  "utils",
+  "plugins",
+  "platforms",
+];
+
+function createBoundedSerialShardFixture(
+  env: NodeJS.ProcessEnv,
+  memoryGiB: number,
+  logicalCpuCount = 24,
+) {
+  const cwd = createTempDir("openclaw-oxlint-bound-");
+  for (const directory of CORE_FIXTURE_DIRECTORIES) {
+    mkdirSync(join(cwd, "src", directory), { recursive: true });
+  }
+  for (const directory of PLUGIN_FIXTURE_DIRECTORIES) {
+    mkdirSync(join(cwd, "extensions", directory), { recursive: true });
+  }
+  return createOxlintShards({
+    cwd,
+    env,
+    platform: "linux",
+    hostResources: {
+      totalMemoryBytes: memoryGiB * 1024 ** 3,
+      logicalCpuCount,
+    },
+  });
+}
+
 function createPluginShardFixture(
   env: NodeJS.ProcessEnv,
   memoryGiB: number,
@@ -413,6 +450,105 @@ describe("run-oxlint", () => {
       shouldSerializeShards({ OPENCLAW_OXLINT_SHARDS_SERIAL: "1", CI: "true" }, ROOMY_HOST),
     ).toBe(true);
     expect(shouldSerializeShards({ OPENCLAW_OXLINT_SHARDS_SERIAL: "0" }, ROOMY_HOST)).toBe(false);
+  });
+
+  it.each([
+    { name: "local default 28 GiB", memoryGiB: 28, env: {}, bounded: true },
+    { name: "local default 32 GiB", memoryGiB: 32, env: {}, bounded: true },
+    { name: "local default 40 GiB", memoryGiB: 40, env: {}, bounded: true },
+    { name: "local default 48 GiB boundary", memoryGiB: 48, env: {}, bounded: false },
+    { name: "local default 64 GiB", memoryGiB: 64, env: {}, bounded: false },
+    {
+      name: "local throttled 28 GiB",
+      memoryGiB: 28,
+      env: { OPENCLAW_LOCAL_CHECK_MODE: "throttled" },
+      bounded: true,
+    },
+    {
+      name: "local throttled 64 GiB",
+      memoryGiB: 64,
+      env: { OPENCLAW_LOCAL_CHECK_MODE: "throttled" },
+      bounded: false,
+    },
+    { name: "CI 16 GiB", memoryGiB: 16, env: { CI: "true" }, bounded: true },
+    { name: "CI 24 GiB boundary", memoryGiB: 24, env: { CI: "true" }, bounded: false },
+    { name: "CI 28 GiB", memoryGiB: 28, env: { CI: "true" }, bounded: false },
+    {
+      name: "GitHub Actions 16 GiB",
+      memoryGiB: 16,
+      env: { GITHUB_ACTIONS: "true" },
+      bounded: true,
+    },
+  ])("bounds serial oxlint programs for $name", ({ memoryGiB, env, bounded }) => {
+    expect(
+      shouldBoundSerialOxlintShards({
+        env,
+        hostResources: { totalMemoryBytes: memoryGiB * 1024 ** 3, logicalCpuCount: 8 },
+      }),
+    ).toBe(bounded);
+  });
+
+  it.each([28, 40] as const)(
+    "splits serial core lint into bounded programs and chunks extensions on a %s GiB local host",
+    (memoryGiB) => {
+      const shards = createBoundedSerialShardFixture({}, memoryGiB);
+      const core = shards.filter((shard) => shard.name.startsWith("core"));
+      expect(core).toEqual([
+        oxlintShard("core:stripe:1", "core", "src/media"),
+        oxlintShard("core:stripe:1:src:agents", "core", "src/agents"),
+        oxlintShard("core:stripe:1:ui", "core", "ui"),
+        oxlintShard("core:stripe:2", "core", "src/channels", "src/platforms", "packages"),
+        oxlintShard("core:stripe:3", "core", "src/commands", "src/plugins"),
+        oxlintShard("core:stripe:4", "core", "src/sessions"),
+        oxlintShard("core:stripe:4:src:gateway", "core", "src/gateway"),
+        oxlintShard("core:stripe:5", "core", "src/utils"),
+        oxlintShard("core:stripe:5:src:infra", "core", "src/infra"),
+      ]);
+      const coreTargets = core.flatMap((shard) => shard.args.slice(2));
+      expect(coreTargets.toSorted()).toEqual(
+        [
+          ...CORE_FIXTURE_DIRECTORIES.map((directory) => `src/${directory}`),
+          "ui",
+          "packages",
+        ].toSorted(),
+      );
+      expect(new Set(coreTargets).size).toBe(coreTargets.length);
+      const extensions = shards.filter((shard) => shard.name.startsWith("extensions:"));
+      expect(extensions.length).toBeGreaterThan(1);
+      expect(extensions.flatMap((shard) => shard.args.slice(2))).toEqual(
+        PLUGIN_FIXTURE_DIRECTORIES.map((directory) => `extensions/${directory}`).toSorted(),
+      );
+    },
+  );
+
+  it("keeps the aggregated core plan on roomy local hosts", () => {
+    const core = createBoundedSerialShardFixture({}, 64).filter((shard) =>
+      shard.name.startsWith("core"),
+    );
+    expect(core).toEqual([oxlintShard("core", "core", "src", "ui", "packages")]);
+  });
+
+  it("keeps the aggregated core and extension plan for explicit serial on roomy local hosts", () => {
+    const shards = createBoundedSerialShardFixture({ OPENCLAW_OXLINT_SHARDS_SERIAL: "1" }, 64);
+    expect(shards).toEqual([
+      oxlintShard("core", "core", "src", "ui", "packages"),
+      oxlintShard("extensions", "extensions", "extensions"),
+      oxlintShard("scripts", "scripts", "scripts"),
+    ]);
+  });
+
+  it("keeps the aggregated core plan for full mode on mid-size local hosts", () => {
+    const core = createBoundedSerialShardFixture({ OPENCLAW_LOCAL_CHECK_MODE: "full" }, 28).filter(
+      (shard) => shard.name.startsWith("core"),
+    );
+    expect(core).toEqual([oxlintShard("core", "core", "src", "ui", "packages")]);
+  });
+
+  it("keeps the CI parallel class aggregated on dedicated 28 GiB runners", () => {
+    const core = createBoundedSerialShardFixture({ CI: "true" }, 28, 16).filter((shard) =>
+      shard.name.startsWith("core"),
+    );
+    expect(core).toEqual([oxlintShard("core", "core", "src", "ui", "packages")]);
   });
 
   it("bounds split-core shard parallelism on roomy CI hosts", () => {
@@ -765,10 +901,13 @@ describe("run-oxlint", () => {
       );
 
       expect(shards.map((shard) => shard.args.slice(2))).toEqual([
-        ["src/agents", "src/zeta"],
+        ["src/zeta"],
+        ["src/agents"],
         ["src/alpha", "src/root.ts"],
-        ["src/beta", "ui"],
-        ["src/gateway", "packages"],
+        ["src/beta"],
+        ["ui"],
+        ["packages"],
+        ["src/gateway"],
         ["src/infra"],
       ]);
       expect(shards.every((shard) => shard.args[1] === "config/tsconfig/oxlint.core.json")).toBe(

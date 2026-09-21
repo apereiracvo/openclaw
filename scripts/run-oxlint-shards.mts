@@ -10,6 +10,7 @@ import {
 import { runWithFailedTrailer } from "./lib/failed-trailer.mts";
 import {
   CI_PARALLEL_MIN_MEMORY_BYTES,
+  isCiLikeEnv,
   isConstrainedCiCheckHost,
   resolveLocalCheckEnv,
 } from "./lib/local-check-runtime.mts";
@@ -96,19 +97,25 @@ export function createOxlintShards({
   splitCore = false,
   splitExtensions = false,
 }: PlatformShardOptions = {}) {
+  // Serial execution alone does not bound peak memory: a monolithic core
+  // program reaches ~21 GiB RSS on a 28 GiB host, and GOMEMLIMIT is a soft Go
+  // limit that cannot contain its live type graph. Serial runs on memory-bound
+  // hosts must also split into independently bounded Programs, isolating the
+  // targets whose semantic caches alone measure >12 GiB RSS.
+  const runShardsSerial = shouldRunOxlintShardsSerial({ env, platform, hostResources });
   const constrainedSerial =
-    hostResources.totalMemoryBytes < CI_PARALLEL_MIN_MEMORY_BYTES &&
-    shouldRunOxlintShardsSerial({ env, platform, hostResources });
+    runShardsSerial && shouldBoundSerialOxlintShards({ env, hostResources });
   const coreGroups =
     splitCore || constrainedSerial ? createCoreOxlintShards({ cwd, readDir }) : [CORE_SHARD];
   // Bound semantic checker caches without rebuilding the full type graph for every directory.
   const coreShards =
     constrainedSerial && !splitCore
       ? Array.from({ length: DEFAULT_CONSTRAINED_CORE_STRIPES }, (_, index) =>
-          selectCoreOxlintStripe(coreGroups, {
-            index: index + 1,
-            total: DEFAULT_CONSTRAINED_CORE_STRIPES,
-          }),
+          selectCoreOxlintStripe(
+            coreGroups,
+            { index: index + 1, total: DEFAULT_CONSTRAINED_CORE_STRIPES },
+            { isolateLargeTargets: true },
+          ),
         ).flat()
       : coreGroups;
   // Unsplit plugin lint can exceed small-host RAM even with a single lint thread.
@@ -239,6 +246,24 @@ export function shouldRunOxlintShardsSerial({
     resources.totalMemoryBytes < FAST_LOCAL_CHECK_MIN_MEMORY_BYTES ||
     resources.logicalCpuCount < FAST_LOCAL_CHECK_MIN_CPUS
   );
+}
+
+/**
+ * Returns whether serial oxlint shards must be bounded into independently
+ * sized Programs so no single tsgolint process can consume most of the host.
+ * CI hosts keep the CI parallel-memory class; local runs use the fast-check
+ * memory bar instead, so default/throttled local hosts in the 24-48 GiB band
+ * split instead of running one unbounded serial core program.
+ */
+export function shouldBoundSerialOxlintShards({
+  env = process.env,
+  hostResources,
+}: ResourceOptions = {}) {
+  const resources = resolveHostResources(hostResources);
+  const memoryClass = isCiLikeEnv(env)
+    ? CI_PARALLEL_MIN_MEMORY_BYTES
+    : FAST_LOCAL_CHECK_MIN_MEMORY_BYTES;
+  return resources.totalMemoryBytes < memoryClass;
 }
 
 function isRemoteChangedGateEnv(env: NodeJS.ProcessEnv) {
