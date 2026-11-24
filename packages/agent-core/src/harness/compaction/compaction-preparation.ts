@@ -1,4 +1,4 @@
-import type { Usage } from "@openclaw/llm-core";
+import type { HistoryUsage } from "@openclaw/llm-core";
 import { sliceUtf16Safe, truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import type { AgentMessage } from "../../types.js";
 import {
@@ -63,13 +63,13 @@ function extractLatestUserRequest(messages: AgentMessage[]): string | undefined 
   return `${truncateUtf16Safe(source, headBudget)}${LATEST_USER_REQUEST_TRUNCATED_MARKER}${sliceUtf16Safe(source, -(contentBudget - headBudget))}`;
 }
 
-export function calculateContextTokens(usage: Usage): number {
+export function calculateContextTokens(usage: HistoryUsage): number {
   if (usage.contextUsage?.state === "available") {
     return usage.contextUsage.totalTokens;
   }
   return usage.totalTokens || usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 }
-function getAssistantUsage(msg: AgentMessage): Usage | undefined {
+function getAssistantUsage(msg: AgentMessage): HistoryUsage | undefined {
   return msg.role === "assistant" &&
     "usage" in msg &&
     msg.stopReason !== "aborted" &&
@@ -94,7 +94,7 @@ function isUnavailableContextBarrier(message: AgentMessage): boolean {
   );
 }
 
-export function getLastAssistantUsage(entries: SessionTreeEntry[]): Usage | undefined {
+export function getLastAssistantUsage(entries: SessionTreeEntry[]): HistoryUsage | undefined {
   for (const entry of entries.toReversed()) {
     if (entry.type === "message") {
       if (isUnavailableContextBarrier(entry.message)) {
@@ -109,14 +109,12 @@ export function getLastAssistantUsage(entries: SessionTreeEntry[]): Usage | unde
   return undefined;
 }
 
-export type CompactionContextUsageFact = {
+type CompactionContextUsageFact = {
   barrier: boolean;
   usageTokens?: number;
 };
 
-export function collectCompactionContextUsageFact(
-  message: AgentMessage,
-): CompactionContextUsageFact {
+function collectCompactionContextUsageFact(message: AgentMessage): CompactionContextUsageFact {
   const usage = getAssistantUsage(message);
   return {
     barrier: isUnavailableContextBarrier(message),
@@ -146,7 +144,7 @@ export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEst
 }
 
 /** Readers supply collected scalar facts; array callers estimate only the required tail. */
-export function estimateContextTokensFromFacts(facts: {
+function estimateContextTokensFromFacts(facts: {
   length: number;
   usageAt: (index: number) => CompactionContextUsageFact | undefined;
   estimateAt: (index: number) => number;
@@ -242,7 +240,7 @@ export function prepareCompactionEntries(
   return ok(preparation);
 }
 
-export type CompactionPreparationMessageFact = {
+type CompactionPreparationMessageFact = {
   sourceIndex: number;
   role: AgentMessage["role"];
   tokens: number;

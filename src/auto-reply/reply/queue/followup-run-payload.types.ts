@@ -36,6 +36,7 @@ import type {
   VerboseLevel,
 } from "../../thinking.shared.js";
 import type { GoalContinuation } from "../goal-continuation.types.js";
+import type { ReplyCallbackCustodyBinding } from "../reply-callback-custody.js";
 import type {
   ScheduledSessionAutomation,
   SessionEventExecution,
@@ -51,7 +52,7 @@ export type {
 } from "../../get-reply-options.types.js";
 
 // Leaf contracts only: get-reply.types.ts imports this module.
-export type FollowupRunPayload = {
+export type FollowupRunPayload = ReplyCallbackCustodyBinding & {
   /** Original config owner, read only when this input receives a new execution admission. */
   readAdmissionConfig?: () => OpenClawConfig;
   /** External-turn eligibility; queued execution refreshes the session-selected profile. */

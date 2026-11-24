@@ -7,7 +7,7 @@ import {
   readAdmittedRunOperatorAuthority,
   resolveAdmittedRunActiveAssertion,
 } from "../../agents/admitted-run-context.js";
-import { normalizeModelRef } from "../../agents/model-ref-shared.js";
+import { normalizeModelRef } from "../../agents/model-selection-normalize.js";
 import { composeSessionSourceAssertion } from "../../config/sessions/session-source-authority.js";
 import { logVerbose } from "../../globals.js";
 import { getProcessGatewayPluginMetadataSnapshot } from "../../plugins/current-plugin-metadata-state.js";
@@ -34,7 +34,7 @@ import {
   createManagerTurnCompletion,
   createManagerTurnSettlement,
 } from "./manager.turn-completion.js";
-import { consumeAcpTurnStream } from "./manager.turn-stream.js";
+import { consumeAcpTurnStream, createAcpTurnProgressReporter } from "./manager.turn-stream.js";
 import {
   ACP_TURN_TIMEOUT_DETAIL_CODE,
   awaitTurnWithTimeout,
@@ -485,6 +485,7 @@ export async function runManagerTurn(params: {
               };
               signal.addEventListener("abort", onTurnAborted, { once: true });
               const eventGate = { open: true };
+              const reportProgress = createAcpTurnProgressReporter(operation?.watchdog, signal);
               const turnPromise = consumeAcpTurnStream({
                 runtime,
                 source: composeSessionSourceAssertion([assertSignalAdmission], (assertSource) => {
@@ -533,12 +534,13 @@ export async function runManagerTurn(params: {
                     );
                   }
                 },
-                onOutputEvent: () => {
+                onOutputEvent: (event) => {
                   modelExecution?.signal.throwIfAborted();
                   if (!params.isCurrentActor()) {
                     return;
                   }
                   sawTurnOutput = true;
+                  reportProgress(event);
                 },
                 onEvent: completion.onEvent,
               });
