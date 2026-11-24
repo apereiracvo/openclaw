@@ -14,7 +14,7 @@ import { chatSendPendingReason } from "./chat-send-support.ts";
 import type { ChatState } from "./chat-state-contract.ts";
 import type { ChatPageHost } from "./chat-state-host.ts";
 import type { ChatProps } from "./chat-view.tsx";
-import { hasDirectSessionRun, isChatBusy } from "./run-lifecycle.ts";
+import { dismissChatRunError, hasDirectSessionRun, isChatBusy } from "./run-lifecycle.ts";
 
 registerChatSessionEnglish();
 
@@ -32,14 +32,20 @@ export function createChatPaneRunRecoveryActions(
     | "chatMentions"
     | "chatReplyTarget"
     | "chatGoalDraftMode"
+    | "chatRunError"
+    | "chatDismissedRunErrorId"
   >,
   options: {
     canSend: boolean;
     isCurrent: () => boolean;
     latestFailedRunId: () => string | undefined;
     onRewindMessage?: ChatProps["onRewindMessage"];
+    onStartNewSession?: (summary: string) => Promise<boolean>;
   },
-): Pick<ChatProps, "onRetryRun" | "failedMessageEditSource"> {
+): Pick<
+  ChatProps,
+  "onRetryRun" | "onStartNewSession" | "failedMessageEditSource" | "onDismissRunError"
+> {
   const sessionKey = state.sessionKey;
   const ownsFailure = (runId: string) =>
     options.isCurrent() &&
@@ -70,6 +76,16 @@ export function createChatPaneRunRecoveryActions(
           }
         }
       : undefined,
+    onStartNewSession:
+      options.canSend && options.onStartNewSession
+        ? (runId, summary) => {
+            if (ownsFailure(runId)) {
+              void options.onStartNewSession?.(summary);
+            }
+          }
+        : undefined,
+    // Reply failures can be dismissed; placement failures keep their recovery action.
+    onDismissRunError: state.chatRunError ? () => dismissChatRunError(state) : undefined,
   };
 }
 
@@ -195,6 +211,12 @@ export function chatSubmitState(
   const controlCommand = isChatControlCommand(state.chatMessage);
   const routePending = state.isRouteSessionPending?.() === true;
   return {
+    initialSubmission:
+      nativeChat &&
+      state.chatMessages.length === 1 &&
+      Boolean(
+        state.chatSubmissions?.readInitial(state.sessionKey, state.client, state.currentSessionId),
+      ),
     goalResumeBusy: isChatBusy(state) || hasDirectSessionRun(state),
     ...(routePending || (connectionPendingReason && !controlCommand) ? { canSend: false } : {}),
     submitDisabledReason:

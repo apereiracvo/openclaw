@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { DatabaseSync } from "node:sqlite";
+import { constants, DatabaseSync } from "node:sqlite";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearRuntimeConfigSnapshot,
@@ -8,26 +8,37 @@ import {
 import { upsertSessionEntryCore } from "../config/sessions/session-accessor.js";
 import {
   listSessionPendingInputs,
+  readSessionPendingInput,
   stageSessionPendingInput,
 } from "../config/sessions/session-accessor.pending-inputs.js";
+import { runSessionStartupMigration } from "../config/sessions/startup-migration-runtime.js";
+import * as nodeSqlite from "../infra/node-sqlite.js";
 import { openNodeSqliteDatabase } from "../infra/node-sqlite.js";
 import { assertSqliteSchemaContains } from "../infra/sqlite-schema-contract.test-support.js";
 import { admitSqliteSchema } from "../infra/sqlite-schema-facts.js";
 import { runSqliteImmediateTransactionSync } from "../infra/sqlite-transaction.js";
+import { requireNativeSqliteDatabase } from "../test-utils/native-sqlite.js";
 import { useSessionStoreTempDirs } from "../test-utils/session-state-cleanup.js";
 import { canonicalSessionValidationSchemaSql } from "./openclaw-agent-canonical-validation-schema.js";
+import { withAgentDatabaseMaintenanceLease } from "./openclaw-agent-db-maintenance-lease.js";
+import { migrateOpenClawAgentDatabaseForMaintenance } from "./openclaw-agent-db-maintenance.js";
 import { ensureOpenClawAgentDatabaseSchema } from "./openclaw-agent-db-schema.js";
 import {
   closeOpenClawAgentDatabasesForTest,
   closeOpenClawAgentDatabasesAsync,
   openOpenClawAgentDatabase,
 } from "./openclaw-agent-db.js";
+import { migrateAgentPendingInputEndingsInTransaction } from "./openclaw-agent-pending-input-endings-schema.js";
 import {
   ensureSessionPendingInputsSchema,
   ensureSessionInputCompletionsSchema,
   hasSessionPendingInputsSchema,
 } from "./openclaw-agent-pending-inputs-schema.js";
 import { OPENCLAW_AGENT_SCHEMA_SQL } from "./openclaw-agent-schema.js";
+import {
+  assertOpenClawMigrationWitnessPreserved,
+  captureOpenClawMigrationWitness,
+} from "./openclaw-migration-witness.js";
 import {
   expectRow,
   expectRows,
@@ -48,6 +59,14 @@ async function previousDatabase(filename: string) {
   fs.renameSync(`${filename}.previous`, filename);
   return new DatabaseSync(filename);
 }
+async function migratePreviousDatabase(
+  options: { agentId: string; env: NodeJS.ProcessEnv },
+  pathname: string,
+) {
+  await withAgentDatabaseMaintenanceLease(options, (maintenance) =>
+    migrateOpenClawAgentDatabaseForMaintenance({ ...options, pathname }, maintenance),
+  );
+}
 async function stage(
   scope: Parameters<typeof stageSessionPendingInput>[0],
   runId: string,
@@ -58,7 +77,7 @@ async function stage(
     message: { role: "user", content, timestamp: 1, idempotencyKey: `${runId}:user` },
     assertCurrent() {},
   });
-  receipt!.finish("interrupted");
+  receipt!.finish("interrupted", "failed");
   await receipt!.settled?.();
   return receipt!;
 }
@@ -83,6 +102,224 @@ describe("pending input additive schema", () => {
     } finally {
       exec.mockRestore();
     }
+  });
+
+  it.each([41, 42])("migrates version %s through registered admission without rewriting messages", async (previousVersion) => {
+    const options = fixture();
+    const scope = {
+      ...options,
+      sessionKey: "agent:main:test",
+      sessionId: "test",
+    };
+    await upsertSessionEntryCore(scope, { sessionId: scope.sessionId, updatedAt: 1 });
+    const filename = openOpenClawAgentDatabase(options).path;
+    const database = await previousDatabase(filename);
+    database.exec(`
+      ALTER TABLE session_pending_inputs DROP COLUMN end_cause;
+      ALTER TABLE session_pending_inputs DROP COLUMN origin_source_json;
+      ${previousVersion === 41 ? "DROP TABLE agent_tool_usage;" : ""}
+      PRAGMA user_version = ${previousVersion};
+      UPDATE schema_meta SET schema_version = ${previousVersion} WHERE meta_key = 'primary';
+    `);
+    const messages = [
+      { role: "user", content: "stopped", __openclaw: { pendingInputCancelledByUser: true } },
+      { role: "user", content: "dismissed", display: false },
+      {
+        role: "user", content: "retryable",
+        inputProvenance: { kind: "inter_session", sourceSessionKey: "agent:main:parent" },
+      },
+      { role: "user", content: "not a boolean", __openclaw: { pendingInputCancelledByUser: 1 } },
+      { role: "user", content: "false is not stop", __openclaw: { pendingInputCancelledByUser: false } },
+      { role: "user", content: "string is not stop", __openclaw: { pendingInputCancelledByUser: "true" } },
+    ].map((message) => JSON.stringify(message));
+    for (const [index, message] of messages.entries()) {
+      database
+        .prepare(
+          `INSERT INTO session_pending_inputs
+          (input_id, session_key, session_id, idempotency_key, run_id, request_hash,
+           message_json, lifecycle_generation, state, accepted_at)
+          VALUES (?, 'agent:main:test', 'test', ?, ?, 'hash', ?, 'old', 'cancelled', 1)`,
+        )
+        .run(String(index), String(index), String(index), message);
+    }
+    const originalEnvelope = database.prepare(
+      "SELECT input_id, session_key, session_id, idempotency_key, run_id, request_hash, message_json, lifecycle_generation, state, accepted_at FROM session_pending_inputs ORDER BY seq",
+    ).all();
+    const witness = captureOpenClawMigrationWitness(database, {
+      role: "agent",
+      agentId: "main",
+    });
+    expect(() =>
+      runSqliteImmediateTransactionSync(database, () => {
+        migrateAgentPendingInputEndingsInTransaction(database);
+        throw new Error("rollback migration");
+      }),
+    ).toThrow("rollback migration");
+    expect(tableHasColumn(database, "session_pending_inputs", "end_cause")).toBe(false);
+    expect(tableHasColumn(database, "session_pending_inputs", "origin_source_json")).toBe(false);
+    expect(database.prepare("PRAGMA user_version").get()).toEqual({ user_version: previousVersion });
+    expectRow(database, "SELECT schema_version FROM schema_meta WHERE meta_key = 'primary'", {
+      schema_version: previousVersion,
+    });
+    expect(
+      database.prepare("SELECT message_json FROM session_pending_inputs ORDER BY seq").all(),
+    ).toEqual(messages.map((message_json) => ({ message_json })));
+    database.close();
+    await migratePreviousDatabase(options, filename);
+    const admitted = openOpenClawAgentDatabase(options).db;
+    expect(admitted.prepare("PRAGMA user_version").get()).toEqual({ user_version: 43 });
+    expectRows(admitted, "SELECT * FROM agent_tool_usage", []);
+    expectRows(admitted,
+      "SELECT input_id, session_key, session_id, idempotency_key, run_id, request_hash, message_json, lifecycle_generation, state, accepted_at FROM session_pending_inputs ORDER BY seq",
+      originalEnvelope,
+    );
+    expectRow(admitted, "SELECT schema_version FROM schema_meta WHERE meta_key = 'primary'", {
+      schema_version: 43,
+    });
+    expect(
+      admitted
+        .prepare(
+          "SELECT message_json, end_cause, origin_source_json FROM session_pending_inputs ORDER BY seq",
+        )
+        .all(),
+    ).toEqual(
+      messages.map((message_json, index) => ({
+        message_json,
+        end_cause: index < 2 ? "user-stop" : null,
+        origin_source_json: null,
+      })),
+    );
+    expect(
+      assertOpenClawMigrationWitnessPreserved(
+        witness,
+        captureOpenClawMigrationWitness(requireNativeSqliteDatabase(admitted), {
+          role: "agent",
+          agentId: "main",
+        }),
+      ),
+    ).toEqual({ warnings: ["Preexisting session history gap: emptyWindows (1)"] });
+    admitSqliteSchema(requireNativeSqliteDatabase(admitted));
+    const exec = vi.spyOn(admitted, "exec");
+    try {
+      ensureSessionPendingInputsSchema(admitted);
+      expect(exec).not.toHaveBeenCalled();
+    } finally {
+      exec.mockRestore();
+    }
+  });
+
+  it.each([41, 42])("admits version %s without creating an absent optional pending-input table", async (previousVersion) => {
+    const options = fixture();
+    const filename = openOpenClawAgentDatabase(options).path;
+    {
+      using old = await previousDatabase(filename);
+      old.exec(`
+        DROP TABLE session_pending_inputs;
+        ${previousVersion === 41 ? "DROP TABLE agent_tool_usage;" : ""}
+        PRAGMA user_version = ${previousVersion};
+        UPDATE schema_meta SET schema_version = ${previousVersion} WHERE meta_key = 'primary';
+      `);
+    }
+    await migratePreviousDatabase(options, filename);
+    const admitted = openOpenClawAgentDatabase(options).db;
+    expect(admitted.prepare("PRAGMA user_version").get()).toEqual({ user_version: 43 });
+    expectRow(admitted, "SELECT schema_version FROM schema_meta WHERE meta_key = 'primary'", {
+      schema_version: 43,
+    });
+    expect(tableExists(admitted, "session_pending_inputs")).toBe(false);
+  });
+
+  it("rolls back the registered 41→43 migration when schema publication refuses", async () => {
+    const options = fixture();
+    const sessionKey = "agent:main:publication-refusal";
+    const sessionId = "publication-refusal-session";
+    await upsertSessionEntryCore({ ...options, sessionKey }, { sessionId, updatedAt: 1 });
+    const filename = openOpenClawAgentDatabase(options).path;
+    let originalEnvelope = "";
+    let originalMetadata = "";
+    {
+      using old = await previousDatabase(filename);
+      old.exec(
+        "DROP TABLE agent_tool_usage;" +
+        "ALTER TABLE session_pending_inputs DROP COLUMN end_cause;" +
+        "ALTER TABLE session_pending_inputs DROP COLUMN origin_source_json;" +
+        "PRAGMA user_version=41; UPDATE schema_meta SET schema_version=41 WHERE meta_key='primary';",
+      );
+      old.prepare(
+        `INSERT INTO session_pending_inputs
+        (input_id, session_key, session_id, idempotency_key, run_id, request_hash,
+         message_json, lifecycle_generation, state, accepted_at)
+        VALUES ('refused-input', ?, ?, 'refused-key', 'refused-run', 'hash', ?, 'old', 'cancelled', 1)`,
+      ).run(
+        sessionKey,
+        sessionId,
+        JSON.stringify({
+          role: "user",
+          content: "Preserve this accepted input on publication refusal",
+          __openclaw: { pendingInputCancelledByUser: true },
+          inputProvenance: { kind: "inter_session", sourceSessionKey: "agent:main:parent" },
+        }),
+      );
+      originalEnvelope = JSON.stringify(
+        old.prepare("SELECT * FROM session_pending_inputs ORDER BY seq").all(),
+      );
+      originalMetadata = JSON.stringify(
+        old.prepare("SELECT * FROM schema_meta WHERE meta_key='primary'").get(),
+      );
+    }
+    let migrationOpens = 0;
+    let toolUsageCreations = 0;
+    let versionPublications = 0;
+    let publicationRefusals = 0;
+    const open = nodeSqlite.openNodeSqliteDatabase;
+    // Keep the real maintenance owner, schema admission and integrity worker. Native
+    // authorization refuses only the actual final metadata write, not a schema object.
+    const observer = vi.spyOn(nodeSqlite, "openNodeSqliteDatabase").mockImplementation((...args) => {
+      const database = open(...args);
+      if (args[0] === filename && args[1]?.readOnly !== true) {
+        migrationOpens += 1;
+        database.setAuthorizer((action, name, argument) => {
+          if (action === constants.SQLITE_CREATE_TABLE && name === "agent_tool_usage") {
+            toolUsageCreations += 1;
+          }
+          if (action === constants.SQLITE_PRAGMA && name === "user_version" && argument === "43") {
+            versionPublications += 1;
+          }
+          if (
+            action === constants.SQLITE_UPDATE &&
+            name === "schema_meta" &&
+            argument === "schema_version"
+          ) {
+            publicationRefusals += 1;
+            return constants.SQLITE_DENY;
+          }
+          return constants.SQLITE_OK;
+        });
+      }
+      return database;
+    });
+    try {
+      await expect(migratePreviousDatabase(options, filename)).rejects.toThrow(/not authorized/i);
+    } finally {
+      observer.mockRestore();
+      await closeAgents();
+    }
+    expect(migrationOpens).toBe(1);
+    expect(toolUsageCreations).toBe(1);
+    expect(versionPublications).toBe(1);
+    expect(publicationRefusals).toBe(1);
+    using observed = new DatabaseSync(filename);
+    expect(observed.prepare("PRAGMA user_version").get()).toEqual({ user_version: 41 });
+    expect(tableExists(observed, "agent_tool_usage")).toBe(false);
+    expect(tableHasColumn(observed, "session_pending_inputs", "end_cause")).toBe(false);
+    expect(tableHasColumn(observed, "session_pending_inputs", "origin_source_json")).toBe(false);
+    expectRow(observed, "SELECT schema_version FROM schema_meta WHERE meta_key='primary'", { schema_version: 41 });
+    expect(
+      JSON.stringify(observed.prepare("SELECT * FROM session_pending_inputs ORDER BY seq").all()),
+    ).toBe(originalEnvelope);
+    expect(
+      JSON.stringify(observed.prepare("SELECT * FROM schema_meta WHERE meta_key='primary'").get()),
+    ).toBe(originalMetadata);
   });
 
   beforeEach(() => {
@@ -249,4 +486,88 @@ describe("pending input additive schema", () => {
       }
     },
   );
+
+  it.each([
+    { marker: { __openclaw: { pendingInputCancelledByUser: true } }, retired: true },
+    { marker: { display: false }, retired: true },
+    { marker: {}, retired: false },
+  ])("migrates retirement before reclamation: %j", async ({ marker, retired }) => {
+    const options = fixture();
+    const scope = {
+      ...options,
+      sessionKey: "agent:main:legacy-retired",
+      sessionId: "legacy-retired-session",
+    };
+    await upsertSessionEntryCore(scope, { sessionId: scope.sessionId, updatedAt: 1 });
+    const sourceTurn = {
+      role: "user" as const,
+      content: "legacy retired input",
+      timestamp: 100,
+      idempotencyKey: "channel-user:v1:legacy-retired",
+    };
+    const stageInput = (
+      runId: string,
+      overrides: Partial<Parameters<typeof stageSessionPendingInput>[1]> = {},
+    ) =>
+      stageSessionPendingInput(scope, {
+        runId,
+        message: sourceTurn,
+        assertCurrent() {},
+        ...overrides,
+      });
+    const first = (await stageInput("legacy-attempt-1"))!;
+    first.finish("cancelled", "failed");
+    await first.settled?.();
+    const filename = openOpenClawAgentDatabase(options).path;
+    const legacyMessage = JSON.stringify({ ...sourceTurn, ...marker });
+    {
+      using old = await previousDatabase(filename);
+      old.exec(`
+        ALTER TABLE session_pending_inputs DROP COLUMN end_cause;
+        ALTER TABLE session_pending_inputs DROP COLUMN origin_source_json;
+        PRAGMA user_version = 42;
+        UPDATE schema_meta SET schema_version = 42 WHERE meta_key = 'primary';
+      `);
+      old
+        .prepare("UPDATE session_pending_inputs SET message_json = ? WHERE input_id = ?")
+        .run(legacyMessage, first.inputId);
+    }
+    await migratePreviousDatabase(options, filename);
+    await runSessionStartupMigration({
+      cfg: { session: { store: filename } },
+      env: options.env,
+      agentIds: new Set(["main"]),
+      log: { info: vi.fn(), warn: vi.fn() },
+    });
+    expect(await readSessionPendingInput(scope, first.inputId)).toMatchObject({
+      state: "cancelled",
+      ...(retired ? { endCause: "user-stop" } : {}),
+    });
+    if (retired) {
+      await expect(
+        stageInput("legacy-attempt-2", { reclaimCancelledSourceTurn: true }),
+      ).rejects.toThrow("idempotency key conflicts");
+      await expect(stageInput("legacy-attempt-1", { retryCancelled: true })).rejects.toThrow(
+        "ownership ended",
+      );
+    } else {
+      const renewed = (await stageInput("legacy-attempt-2", {
+        reclaimCancelledSourceTurn: true,
+      }))!;
+      try {
+        expect(renewed.inputId).toBe(first.inputId);
+        expect(await readSessionPendingInput(scope, first.inputId)).toMatchObject({
+          state: "queued",
+        });
+      } finally {
+        renewed.finish("interrupted", "failed");
+        await renewed.settled?.();
+      }
+    }
+    expect(
+      openOpenClawAgentDatabase(options)
+        .db.prepare("SELECT message_json FROM session_pending_inputs WHERE input_id = ?")
+        .get(first.inputId),
+    ).toEqual({ message_json: legacyMessage });
+  });
 });

@@ -42,7 +42,7 @@ export async function prepareEmbeddedAttemptBootstrap(params: {
   isRawModelRun: boolean;
 }) {
   const { attempt } = params;
-  const bootstrapWorkspaceDir = resolveRunBootstrapWorkspaceDir({
+  const bootstrapWorkspaceDir = await resolveRunBootstrapWorkspaceDir({
     ...attempt,
     workspaceDir: params.setup.resolvedWorkspace,
     agentId: params.setup.sessionAgentId,
@@ -62,14 +62,16 @@ export async function prepareEmbeddedAttemptBootstrap(params: {
     workspaceDir: bootstrapWorkspaceDir,
     warn: (message) => log.warn(message),
   });
+  const executionWorkspaceDir = attempt.sessionRoot ?? params.setup.resolvedWorkspace;
   const resolveWorkspaceBootstrapFiles = () =>
     resolveBootstrapFilesForRun({
-      bootstrapUserProfileId: attempt.bootstrapUserProfileId,
+      bootstrapUserProfileId: attempt.sessionUserProfileId,
       config: attempt.config,
       sessionKey: attempt.sessionKey,
       sessionId: attempt.sessionId,
       chatType: attempt.chatType,
       workspaceDir: bootstrapWorkspaceDir,
+      executionWorkspaceDir,
       agentId: params.setup.sessionAgentId,
       warn: bootstrapWarn,
       contextMode: attempt.bootstrapContextMode,
@@ -126,8 +128,8 @@ export async function prepareEmbeddedAttemptBootstrap(params: {
   let resolvedContextFiles: EmbeddedContextFile[] = [];
   if (!shouldSkipBootstrapInjection) {
     const bootstrapFiles = preloadedBootstrapFiles ?? (await resolveWorkspaceBootstrapFiles());
-    // Only the creation-validated project root may add instructions. Neither the
-    // run workspace nor an arbitrary cwd supplies selected-project provenance.
+    // Selected provenance is separate from the native execution-project layer.
+    // Neither the run workspace nor an arbitrary cwd can invent this fact.
     const executionAgentsRoot = attempt.executionAgentsRootDir;
     const executionProjectFiles: WorkspaceBootstrapFile[] = [];
     // Confinement owns all reads; a recorded root must match before layering.
@@ -143,7 +145,10 @@ export async function prepareEmbeddedAttemptBootstrap(params: {
         (attempt.sessionRoot.trim() &&
           resolveUserPath(attempt.sessionRoot) === resolveUserPath(executionAgentsRoot))) &&
       resolveRealpathOrAbsolute(bootstrapWorkspaceDir) !==
-        resolveRealpathOrAbsolute(executionAgentsRoot)
+        resolveRealpathOrAbsolute(executionAgentsRoot) &&
+      (!executionWorkspaceDir ||
+        resolveRealpathOrAbsolute(executionWorkspaceDir) !==
+          resolveRealpathOrAbsolute(executionAgentsRoot))
     ) {
       // The full resolver would load private project files, run bootstrap hooks
       // and replace the agent workspace's session snapshot. Keep load diagnostics.
@@ -208,6 +213,7 @@ export async function prepareEmbeddedAttemptBootstrap(params: {
   return {
     ...bootstrapBudget,
     bootstrapMode,
+    bootstrapCompleted: bootstrapRouting.bootstrapCompleted,
     contextFiles,
     bootstrapInjectionStats,
     shouldRecordCompletedBootstrapTurn,

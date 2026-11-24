@@ -1,4 +1,5 @@
 import { deepStrictEqual } from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -8,7 +9,12 @@ import type { EngineConnection } from "../infra/sql-connection.js";
 import { runSqliteImmediateTransactionSync } from "../infra/sqlite-transaction.js";
 import { readConfigMachineState } from "./config-machine-state.js";
 import { execSql, openRawDatabase } from "./database-preflight-fixtures.test-support.js";
-import { closeOpenClawAgentDatabasesForTest } from "./openclaw-agent-db.js";
+import {
+  closeOpenClawAgentDatabasesAsync,
+  closeOpenClawAgentDatabasesForTest,
+  openOpenClawAgentDatabase,
+} from "./openclaw-agent-db.js";
+import { OPENCLAW_AGENT_SCHEMA_VERSION } from "./openclaw-agent-db-contract.js";
 import {
   assertOpenClawDatabasesReady,
   preflightOpenClawStateDatabasePath,
@@ -418,6 +424,11 @@ function expectNewerSchema(message: string) {
 
 it.each([
   [
+    "current shared40 schema",
+    "PRAGMA user_version = 40;",
+    { status: "exact", requiresWrite: false },
+  ],
+  [
     "retired cron history",
     `CREATE TABLE cron_run_logs (entry_json TEXT); INSERT INTO cron_run_logs VALUES ('{"retained":true}');`,
     {
@@ -597,4 +608,101 @@ it.each([33, 34])(
       });
     });
   },
+);
+
+// D supplies exact built export mappings. No hashed chunk name or copied old-reader code is guessed.
+const olderD = {
+  root: process.env.OPENCLAW_QA_INSTALLED_D_ROOT,
+  stateModule: process.env.OPENCLAW_QA_INSTALLED_D_STATE_PREFLIGHT_MODULE,
+  stateExport: process.env.OPENCLAW_QA_INSTALLED_D_STATE_PREFLIGHT_EXPORT,
+  agentModule: process.env.OPENCLAW_QA_INSTALLED_D_AGENT_PREFLIGHT_MODULE,
+  agentExport: process.env.OPENCLAW_QA_INSTALLED_D_AGENT_PREFLIGHT_EXPORT,
+  node: process.env.OPENCLAW_QA_ADMISSION_NODE,
+  candidate: process.env.OPENCLAW_QA_BUILT_CANDIDATE_ROOT,
+};
+it.skipIf(!olderD.stateModule && !olderD.agentModule)(
+  "actual installed D refuses candidate-owned schema40/43 copies without changing either family (opt-in)",
+  async () => {
+    for (const [name, value] of Object.entries(olderD)) {
+      expect(value, "Missing D handoff input: " + name).toBeTruthy();
+    }
+    const installedRoot = fs.realpathSync(olderD.root!);
+    const candidateRoot = fs.realpathSync(olderD.candidate!);
+    expect(candidateRoot).not.toBe(installedRoot);
+    for (const input of [olderD.node, olderD.stateModule, olderD.agentModule]) {
+      expect(path.isAbsolute(input!)).toBe(true);
+      fs.accessSync(input!);
+    }
+    for (const module of [olderD.stateModule, olderD.agentModule]) {
+      expect(fs.realpathSync(module!).startsWith(installedRoot + path.sep)).toBe(true);
+    }
+    const installed = JSON.parse(fs.readFileSync(path.join(installedRoot, "package.json"), "utf8"));
+    const candidate = JSON.parse(fs.readFileSync(path.join(candidateRoot, "package.json"), "utf8"));
+    expect(installed.version).toBe("2026.11.1");
+    expect(installed.openclaw.schemaVersions).toEqual({ state: 39, agent: 41 });
+    expect(candidate.openclaw.schemaVersions).toEqual({ state: 40, agent: 43 });
+    expect([OPENCLAW_STATE_SCHEMA_VERSION, OPENCLAW_AGENT_SCHEMA_VERSION]).toEqual([40, 43]);
+    expect(candidate.openclaw.updateAdmissionProtocol).toBe(1);
+    expect(["index.js", "index.mjs", "entry.js", "entry.mjs"].some((name) =>
+      fs.existsSync(path.join(candidateRoot, "dist", name)),
+    ), "D must supply the normal completed build, not a source/emitter substitute").toBe(true);
+    const stateDir = tempDirs.make("older-D-candidate-copies-");
+    const env = { OPENCLAW_STATE_DIR: stateDir };
+    const statePath = openOpenClawStateDatabase({ env }).path;
+    const agentPath = openOpenClawAgentDatabase({ env, agentId: "main" }).path;
+    await closeOpenClawAgentDatabasesAsync();
+    await closeOpenClawStateDatabaseAsync();
+    const files = [statePath, agentPath].map((source, index) => {
+      const copy = path.join(stateDir, index === 0 ? "shared40.sqlite" : "agent43.sqlite");
+      fs.copyFileSync(source, copy);
+      using witness = openRawDatabase(copy);
+      expectRow(witness, "PRAGMA user_version", { user_version: index === 0 ? 40 : 43 });
+      expectRow(witness, "PRAGMA integrity_check", { integrity_check: "ok" });
+      return fs.realpathSync(copy);
+    });
+    const before = files.map(snapshotSourceFamily);
+    const home = path.join(stateDir, "home");
+    fs.mkdirSync(home);
+    const result = JSON.parse(execFileSync(olderD.node!, [
+      "--input-type=module", "--eval",
+      `
+        import { pathToFileURL } from 'node:url';
+        if (process.versions.node !== '26.12.1') throw new Error('Expected qualified Node26.12.1');
+        const input = JSON.parse(process.argv[1]);
+        const stateModule = await import(pathToFileURL(input.stateModule).href);
+        const agentModule = await import(pathToFileURL(input.agentModule).href);
+        if (typeof stateModule[input.stateExport] !== 'function' ||
+            typeof agentModule[input.agentExport] !== 'function') {
+          throw new Error('D handoff does not expose the exact existing copied-file preflight APIs');
+        }
+        const state = await stateModule[input.stateExport](input.files[0]);
+        const agent = await agentModule[input.agentExport](input.files[1], 'main');
+        process.stdout.write(JSON.stringify({ state, agent }));
+      `,
+      JSON.stringify({ ...olderD, files }),
+    ], {
+      cwd: stateDir,
+      env: {
+        HOME: home,
+        USERPROFILE: home,
+        OPENCLAW_STATE_DIR: path.join(home, "isolated-state"),
+        OPENCLAW_CONFIG_PATH: path.join(home, "absent-config.json"),
+        NODE_DISABLE_COMPILE_CACHE: "1",
+        OPENCLAW_NO_RESPAWN: "1",
+        OPENCLAW_DISABLE_BUNDLED_PLUGINS: "1",
+      },
+      encoding: "utf8",
+      timeout: 30_000,
+      maxBuffer: 1024 * 1024,
+    }));
+    expect(result.state).toMatchObject({ targetVersion: 39, foundVersion: 40,
+      status: "incompatible", requiresWrite: false });
+    expect(result.agent).toMatchObject({ targetVersion: 41, foundVersion: 43,
+      status: "incompatible", requiresWrite: false });
+    expectNewerSchema(result.state.reason ?? "");
+    expect(result.agent.reason).toMatch(/newer|version 43/i);
+    expect(result.agent.reason).not.toMatch(/integrity_check failed|sidecars|unavailable/i);
+    files.forEach((file, index) => deepStrictEqual(snapshotSourceFamily(file), before[index]));
+  },
+  90_000,
 );

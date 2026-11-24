@@ -9,13 +9,19 @@ import {
   triggerInternalHook,
   type AgentBootstrapHookContext,
 } from "../hooks/internal-hooks.js";
+import { resolveRealpathOrAbsolute } from "../infra/boundary-path.js";
 import { rememberBoundedKey } from "../infra/dedupe.js";
 import { isMemoryOriginEligibleForAutomaticInjection } from "../memory-host-sdk/host/types.js";
 import { classifyActiveMemoryWorkspacePaths } from "../plugins/memory-runtime.js";
 import { resolveAgentIdFromSessionKey } from "../routing/session-key.js";
 import { settleCurrentReadPreparations } from "../shared/current-read-authority.js";
 import { resolveUserPath } from "../utils.js";
-import { resolveAgentConfig, resolveDefaultAgentId } from "./agent-scope.js";
+import {
+  resolveAgentConfig,
+  resolveAgentWorkspaceDir,
+  resolveDefaultAgentId,
+  resolveSessionAgentId,
+} from "./agent-scope.js";
 import type { BootstrapContextRunKind } from "./bootstrap-mode.js";
 import { buildBootstrapContextForFiles } from "./embedded-agent-helpers/bootstrap.js";
 import type { EmbeddedContextFile } from "./embedded-agent-helpers/context-file.js";
@@ -24,6 +30,7 @@ import { getAgentWorkspaceAccess } from "./workspace-access.js";
 import { resolveWorkspaceBootstrapPath } from "./workspace-bootstrap-policy.js";
 import { loadPersonalUserBootstrapFile } from "./workspace-personal-bootstrap.js";
 import {
+  DEFAULT_AGENTS_FILENAME,
   DEFAULT_BOOTSTRAP_FILENAME,
   DEFAULT_MEMORY_FILENAME,
   DEFAULT_USER_FILENAME,
@@ -249,9 +256,21 @@ export async function resolveBootstrapFilesForRun(
   params: BootstrapFileResolutionParams,
 ): Promise<WorkspaceBootstrapFile[]> {
   const bootstrapFiles = await resolveBootstrapFiles(params, "registered");
-  // Execution cwd is not selected-project provenance. The runner layers only the
-  // creation-validated root AGENTS after canonical agent bootstrap, without
-  // reading project identity/memory/setup state or invoking project hooks.
+  const executionWorkspaceDir =
+    params.executionWorkspaceDir && resolveUserPath(params.executionWorkspaceDir);
+  if (
+    executionWorkspaceDir &&
+    resolveRealpathOrAbsolute(executionWorkspaceDir) !==
+      resolveRealpathOrAbsolute(params.workspaceDir)
+  ) {
+    // Additional projects contribute only root AGENTS. Select before opening files:
+    // no project identity, memory, setup-state reads or second bootstrap hook pass.
+    const files = await loadWorkspaceBootstrapFiles(executionWorkspaceDir, [DEFAULT_AGENTS_FILENAME]);
+    for (const file of files) {
+      file.origin = { kind: "execution-project", rootPath: executionWorkspaceDir };
+    }
+    bootstrapFiles.push(...files);
+  }
   return bootstrapFiles;
 }
 
@@ -260,6 +279,14 @@ async function resolveBootstrapFiles(
   hooks: BootstrapHookApplication,
 ): Promise<WorkspaceBootstrapFile[]> {
   const access = getAgentWorkspaceAccess(params.workspaceDir);
+  // Personal instructions belong to the editor's configured agent workspace,
+  // independently of the worktree that owns project bootstrap files.
+  const personalWorkspaceDir = resolveUserPath(
+    params.bootstrapUserProfileId && params.config
+      ? resolveAgentWorkspaceDir(params.config, resolveSessionAgentId(params))
+      : params.workspaceDir,
+  );
+  const personalAccess = getAgentWorkspaceAccess(personalWorkspaceDir);
   const sessionKey = params.sessionKey ?? params.sessionId;
   const session = {
     sessionKey,
@@ -269,7 +296,7 @@ async function resolveBootstrapFiles(
   const [workspaceSetupCompleted, rawFiles, personalFile] = await settleCurrentReadPreparations([
     isWorkspaceSetupCompletedForContext(params.workspaceDir, params.readOnlyState),
     loadWorkspaceBootstrapFiles(params.workspaceDir),
-    loadPersonalUserBootstrapFile(params.workspaceDir, params.bootstrapUserProfileId, params.warn),
+    loadPersonalUserBootstrapFile(personalWorkspaceDir, params.bootstrapUserProfileId, params.warn),
   ] as const);
   for (const file of rawFiles) {
     file.origin = { kind: "agent-workspace", rootPath: resolveUserPath(params.workspaceDir) };
@@ -279,12 +306,26 @@ async function resolveBootstrapFiles(
     rawFiles.splice(userIndex < 0 ? rawFiles.length : userIndex + 1, 0, personalFile);
   }
   const ineligibleAutomaticMemoryFiles = await resolveIneligibleAutomaticMemoryFiles({
-    files: rawFiles,
+    files:
+      personalFile && personalWorkspaceDir !== resolveUserPath(params.workspaceDir)
+        ? rawFiles.filter((file) => file !== personalFile)
+        : rawFiles,
     workspaceDir: params.workspaceDir,
     config: params.config,
     agentId: params.agentId,
     warn: params.warn,
   });
+  if (personalFile && personalWorkspaceDir !== resolveUserPath(params.workspaceDir)) {
+    ineligibleAutomaticMemoryFiles.push(
+      ...(await resolveIneligibleAutomaticMemoryFiles({
+        files: [personalFile],
+        workspaceDir: personalWorkspaceDir,
+        config: params.config,
+        agentId: params.agentId,
+        warn: params.warn,
+      })),
+    );
+  }
   const rootMemoryFile = rawFiles.find(
     (file) => file.name === DEFAULT_MEMORY_FILENAME && !file.missing,
   );
@@ -354,7 +395,10 @@ async function resolveBootstrapFiles(
     workspaceSetupCompleted,
     params.workspaceDir,
   );
-  if (getAgentWorkspaceAccess(params.workspaceDir) !== access) {
+  if (
+    getAgentWorkspaceAccess(params.workspaceDir) !== access ||
+    getAgentWorkspaceAccess(personalWorkspaceDir) !== personalAccess
+  ) {
     throw new Error("Workspace access changed while preparing bootstrap context");
   }
   const { workspaceDir, warn } = params;

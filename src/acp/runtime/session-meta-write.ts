@@ -328,6 +328,7 @@ async function persistAcpSessionMeta(
               skipMaintenance,
               maintenanceConfig,
               storePath: store.storePath,
+              source: execution.fileIdentity,
             });
             kickSessionHistoryDiskBudgetMaintenance({
               agentId: scope.agentId,

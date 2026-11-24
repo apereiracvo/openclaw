@@ -4,7 +4,13 @@ import type { Static } from "typebox";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentParamsSchema } from "../../packages/gateway-protocol/src/schema/agent.js";
 import { runQaGatewayFixture } from "../../test/helpers/qa-gateway-cleanup.js";
-import { clearAcpTurnActive, markAcpTurnActive } from "../acp/control-plane/active-turns.js";
+import { awaitGateBeforeSettlement, withinTest } from "../../test/helpers/promise.js";
+import {
+  clearAcpTurnActive,
+  markAcpTurnActive,
+  reserveAcpTurnAdmission,
+  releaseAcpTurnAdmission,
+} from "../acp/control-plane/active-turns.js";
 import { resetAcpActiveTurnsForTests } from "../acp/control-plane/active-turns.test-support.js";
 import {
   clearRuntimeConfigSnapshot,
@@ -17,6 +23,7 @@ import { resetSystemEventsForTest } from "../infra/system-events.js";
 import { withPluginRuntimeGatewayRequestScope } from "../plugins/runtime/gateway-request-scope.js";
 import { resetGatewayWorkAdmission } from "../process/gateway-work-admission.js";
 import { parseAgentSessionKey } from "../routing/session-key.js";
+import { createDeferredCore } from "../shared/deferred.js";
 import { useSessionStoreTempDirs } from "../test-utils/session-state-cleanup.js";
 import { resetAdjustedParamsByToolCallIdForTests } from "./agent-tools.before-tool-call.state.js";
 import { testing as embeddedRunsTesting } from "./embedded-agent-runner/runs.test-support.js";
@@ -34,6 +41,7 @@ import {
   SessionFollowupCompletion,
 } from "./subagents/completion/session-followup-completion.js";
 import { withGatewayToolCallerIdentity } from "./tools/gateway-caller-context.js";
+import * as sendExecutor from "./tools/sessions-send-executor.js";
 import { createSessionsSendTool } from "./tools/sessions-send-tool.js";
 import type { SessionsSendToolOptions } from "./tools/sessions-send-tool.types.js";
 
@@ -256,6 +264,105 @@ describe("sessions tools parent completion and ACP follow-up", () => {
     expect(calls.some((call) => call.method === "send")).toBe(false);
   });
 
+  it("ends admission exactly once before a long native result wait, without releasing result custody", async ({ signal }) => {
+    const requesterKey = "agent:main:discord:direct:long-wait-parent";
+    const targetKey = "agent:main:subagent:long-wait-child";
+    const parentSessionId = "long-wait-parent-session";
+    await seedSession(requesterKey, parentSessionId);
+    await seedSession(targetKey, "long-wait-child-session", {
+      spawnedBy: requesterKey,
+      parentSessionId,
+    });
+    const admitted = createDeferredCore();
+    let callbacks = 0;
+    let settled = false;
+    let completion: SessionFollowupCompletion | undefined;
+    let acceptedRunId = "";
+    const calls: Array<{ method?: string; params?: unknown }> = [];
+    callGatewayMock.mockImplementation(async (request: { method?: string; params?: unknown }) => {
+      calls.push(request);
+      if (request.method === "sessions.resolve") {
+        return { key: targetKey, agentId: "main" };
+      }
+      if (request.method === "sessions.describe") {
+        return {};
+      }
+      if (request.method !== "agent") {
+        throw new Error("Native custody must not poll history/wait or use peer delivery");
+      }
+      const params = agentParams(request);
+      expect(params.sessionKey).toBe(targetKey);
+      acceptedRunId = params.idempotencyKey ?? "";
+      const followup = readFollowupRequest(acceptedRunId, targetKey);
+      if (!followup) {
+        throw new Error("Expected original native result owner");
+      }
+      completion = SessionFollowupCompletion.bind(followup);
+      followup.completion = completion;
+      completion.markAccepted(acceptedRunId);
+      return { runId: acceptedRunId, status: "accepted", acceptedAt: 2_000 };
+    });
+    const execute = sendExecutor.executeSessionsSend;
+    // Observe the callback without replacing the wrapper, executor, dispatch, or native completion.
+    const observed = vi.spyOn(sendExecutor, "executeSessionsSend").mockImplementation(
+      (opts, callId, args, retain) => execute(opts, callId, {
+        ...args,
+        onAdmissionComplete: () => {
+          callbacks += 1;
+          expect(completion?.accepted).toBe(true);
+          args.onAdmissionComplete();
+          admitted.resolve();
+        },
+      }, retain),
+    );
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const pending = withPluginRuntimeGatewayRequestScope(createSessionsSendGatewayScope(), () =>
+      withGatewayToolCallerIdentity(createSessionsSendTestCaller(requesterKey), () =>
+        getSessionTool("sessions_send", { agentSessionKey: requesterKey, agentChannel: "discord" })
+          .execute("long-native-result", {
+            sessionKey: targetKey,
+            message: "Wait for the original result",
+            timeoutSeconds: 60,
+          }),
+      ),
+    ).then((result) => {
+      settled = true;
+      return result;
+    });
+    try {
+      await withinTest(awaitGateBeforeSettlement(
+        admitted.promise, pending, "Send settled before its admission callback",
+      ), signal);
+      expect(callbacks).toBe(1);
+      await vi.advanceTimersByTimeAsync(30_001);
+      expect(settled).toBe(false); // The wrapper's 30s admission timer no longer owns this wait.
+      expect(completion?.signal.aborted).toBe(false);
+      completion!.assertExecutionCurrent(acceptedRunId);
+      await completion!.settle(acceptedRunId, {
+        status: "ok",
+        replyText: "original delayed reply",
+        terminalReply: { disposition: "visible", text: "original delayed reply" },
+      });
+      completion!.finishExecution(acceptedRunId);
+      expect((await pending).details).toMatchObject({
+        status: "ok",
+        runId: acceptedRunId,
+        reply: "original delayed reply",
+        delivery: { status: "skipped" },
+      });
+      expect(callbacks).toBe(1);
+      expect(calls.filter((call) => call.method === "agent")).toHaveLength(1);
+      expect(calls.some((call) => ["send", "agent.wait", "chat.history"].includes(call.method ?? "")))
+        .toBe(false);
+    } finally {
+      completion?.close();
+      vi.useRealTimers();
+      observed.mockRestore();
+      await Promise.allSettled([pending]);
+      await continuations.settle();
+    }
+  });
+
   it("sessions_send annotates an interrupted native child when async ACP metadata is absent", async () => {
     const requesterKey = "agent:main:discord:direct:interrupted-parent";
     const targetKey = "agent:main:subagent:interrupted-child";
@@ -408,6 +515,30 @@ describe("sessions tools parent completion and ACP follow-up", () => {
     completion.close();
     clearAcpTurnActive(targetKey);
     resetAcpActiveTurnsForTests();
+  });
+
+  it("does not let a stale owner or admission release a replacement reservation", () => {
+    resetAcpActiveTurnsForTests();
+    const first = {
+      sessionKey: "agent:main:subagent:reservation-custody",
+      ownerKey: "agent:main:main",
+      admissionId: "first",
+      now: 100,
+    };
+    try {
+      expect(reserveAcpTurnAdmission(first)).toBe(true);
+      releaseAcpTurnAdmission(first);
+      releaseAcpTurnAdmission(first);
+      const replacement = { ...first, admissionId: "replacement" };
+      expect(reserveAcpTurnAdmission(replacement)).toBe(true);
+      releaseAcpTurnAdmission(first);
+      releaseAcpTurnAdmission({ ...replacement, ownerKey: "agent:other:main" });
+      expect(reserveAcpTurnAdmission({ ...first, admissionId: "competitor" })).toBe(false);
+      releaseAcpTurnAdmission(replacement);
+      expect(reserveAcpTurnAdmission(first)).toBe(true);
+    } finally {
+      resetAcpActiveTurnsForTests();
+    }
   });
 
   it("sessions_send atomically rejects a concurrent owner follow-up before the first ACP dispatch becomes active", async () => {

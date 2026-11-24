@@ -14,7 +14,6 @@ import {
   resolveSessionAgentId,
   resolveAgentWorkspaceDir,
 } from "./agent-scope.js";
-import type { AgentRunExecutionContext } from "./command/execution-context.types.js";
 import { sanitizeForPromptLiteral } from "./sanitize-for-prompt.js";
 import { resolveEffectiveToolFsWorkspaceOnly } from "./tool-fs-policy.js";
 
@@ -33,31 +32,32 @@ export function redactRunIdentifier(value: string | undefined): string {
   return redactIdentifier(value, { len: 12 });
 }
 
-/** Recorded roots own bootstrap unless an unconstrained selected project layers on its agent. */
-export function resolveRunBootstrapWorkspaceDir(
-  params: Parameters<typeof resolveRootedRunRuntimeWorkspace>[0] &
-    Pick<AgentRunExecutionContext, "executionAgentsRootDir">,
+/**
+ * A recorded or confined execution root owns bootstrap files only when it checks out the agent
+ * workspace itself. Other roots, such as worktrees of a separate project repository, keep the
+ * agent's identity and instructions; callers layer that root's AGENTS.md as project context.
+ * cwd alone never selects instructions.
+ */
+export async function resolveRunBootstrapWorkspaceDir(
+  params: Parameters<typeof resolveRootedRunRuntimeWorkspace>[0],
   fallback = params.bootstrapWorkspaceDir ?? params.workspaceDir,
-): string {
+): Promise<string> {
+  const agentWorkspace = resolveUserPath(fallback);
   const confined =
     params.requireWorkspaceOnly ||
     resolveEffectiveToolFsWorkspaceOnly({ cfg: params.config, agentId: params.agentId });
-  const agentId = params.agentId?.trim();
-  if (
-    !confined &&
-    agentId &&
-    params.config &&
-    hasAgentRosterProperty(params.config) &&
-    resolveAgentConfig(params.config, agentId) &&
-    params.executionAgentsRootDir?.trim() &&
-    params.sessionRoot?.trim() &&
-    resolveUserPath(params.executionAgentsRootDir) === resolveUserPath(params.sessionRoot)
-  ) {
-    // Creation-derived project instructions layer separately; private bootstrap stays with
-    // the configured agent. Matching roots do not grant authority or override confinement.
-    return resolveUserPath(resolveAgentWorkspaceDir(params.config, agentId));
+  const executionRoot = params.sessionRoot ?? (confined ? params.workspaceDir : undefined);
+  const root = executionRoot && resolveUserPath(executionRoot);
+  if (!root || root === agentWorkspace) {
+    return agentWorkspace;
   }
-  return resolveUserPath(params.sessionRoot ?? (confined ? params.workspaceDir : fallback));
+  const { runGitWorkerOperation } = await import("../infra/git-worker.js");
+  return (await runGitWorkerOperation({
+    type: "checkout.bootstrap-workspace",
+    input: { root, workspace: agentWorkspace },
+  }))
+    ? root
+    : agentWorkspace;
 }
 
 export function resolveRunWorkspaceDir(params: {

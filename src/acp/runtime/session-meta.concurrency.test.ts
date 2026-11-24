@@ -1,4 +1,5 @@
 /** Concurrency tests for authoritative ACP metadata persistence. */
+import { copyFileSync, existsSync, readFileSync, renameSync, statSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { OpenClawConfig } from "../../config/config.js";
@@ -10,8 +11,19 @@ import {
   patchSessionEntryWithKey,
   replaceSessionEntry,
 } from "../../config/sessions/session-accessor.js";
+import {
+  prepareSqliteScope,
+  toDatabaseOptions,
+} from "../../config/sessions/session-accessor.sqlite-scope.js";
 import type { SessionEntry } from "../../config/sessions/types.js";
-import { closeOpenClawAgentDatabasesForTest } from "../../state/openclaw-agent-db.js";
+import {
+  closeOpenClawAgentDatabasesAsync,
+  closeOpenClawAgentDatabasesForTest,
+  resolveOpenClawAgentSqlitePath,
+} from "../../state/openclaw-agent-db.js";
+import { createAgentCreationWitnessSource } from "../../state/openclaw-agent-execution.creation-fixture.test-support.js";
+import { captureOpenClawAgentDatabaseExecution } from "../../state/openclaw-agent-execution.js";
+import { readDatabasePathIdentitySync } from "../../infra/sqlite-worker-identity.js";
 import { closeOpenClawStateDatabaseForTest } from "../../state/openclaw-state-db.js";
 import { withTestDir } from "../../test-helpers/temp-dir.js";
 import { buildAcpDatabaseSessionKey } from "./session-meta-keys.js";
@@ -382,6 +394,130 @@ describe("ACP session metadata write serialization", () => {
 
       writer.release();
       await Promise.all([writer.settled, first]);
+    });
+  });
+  it("refuses physical source replacement after a real ACP decision without replay or publication", async () => {
+    await withTestDir({ prefix: "openclaw-acp-meta-file-replacement-" }, async (dir) => {
+      const storePath = path.join(dir, "sessions.json");
+      const scope = {
+        cfg: { session: { store: storePath } } as OpenClawConfig,
+        databasePath: path.join(dir, "state", "openclaw.sqlite"),
+        sessionKey: "agent:codex:acp:file-replacement",
+      };
+      await seedAcpSessionEntry({
+        storePath,
+        sessionKey: scope.sessionKey,
+        entry: { sessionId: "physical-source-session", updatedAt: 1 },
+      });
+      const initial = {
+        backend: "acpx",
+        agent: "codex",
+        runtimeSessionName: "original-physical-owner",
+        mode: "oneshot" as const,
+        state: "idle" as const,
+        lastActivityAt: 1,
+      };
+      await upsertAcpSessionMeta({ ...scope, mutate: () => initial });
+      // Resolve the registered physical SQLite owner, not the legacy selector filename.
+      const options = toDatabaseOptions(
+        await prepareSqliteScope({
+          agentId: ACP_AGENT_ID,
+          storePath,
+          sessionKey: scope.sessionKey,
+        }),
+      );
+      const pathname = resolveOpenClawAgentSqlitePath(options);
+      expect(pathname).not.toBe(storePath);
+      // Join every native owner: its final close checkpoints the WAL before this copy.
+      await closeOpenClawAgentDatabasesAsync();
+      expect(!existsSync(pathname + "-wal") || statSync(pathname + "-wal").size === 0).toBe(true);
+      const originalBytes = readFileSync(pathname);
+      expect(originalBytes.subarray(0, 16).toString()).toBe("SQLite format 3\0");
+      const replacement = pathname + ".replacement";
+      copyFileSync(pathname, replacement);
+      expect(readFileSync(replacement)).toEqual(originalBytes);
+      const originalIdentity = readDatabasePathIdentitySync(pathname);
+      const replacementIdentity = readDatabasePathIdentitySync(replacement);
+      expect(replacementIdentity.key).not.toBe(originalIdentity.key);
+      const execution = captureOpenClawAgentDatabaseExecution(options);
+      const source = createAgentCreationWitnessSource();
+      let decisions = 0;
+      try {
+        await execution.prepare(source);
+        const accepted = execution.fileIdentity;
+        expect(accepted?.physicalIdentity).toBe(originalIdentity.key.slice("file:".length));
+        await expect(upsertAcpSessionMeta({
+          ...scope,
+          mutate: (current) => {
+            decisions += 1;
+            expect(current).toMatchObject(initial);
+            // Actual pathname replacement at the owner's decision/commit boundary, not a thrown seam.
+            renameSync(replacement, pathname);
+            return { ...current!, runtimeSessionName: "must-not-publish" };
+          },
+        })).rejects.toThrow(/identity|changed|replaced|closed|unavailable/i);
+        expect(execution.fileIdentity).toEqual(accepted);
+        expect(readDatabasePathIdentitySync(pathname).key).toBe(replacementIdentity.key);
+        expect(decisions).toBe(1);
+      } finally {
+        await execution.release();
+        await closeOpenClawAgentDatabasesAsync();
+      }
+      expect(await readAcpSessionMetaAsync(scope)).toMatchObject(initial);
+      expect((await upsertAcpSessionMeta({
+        ...scope,
+        mutate: (current) => ({ ...current!, lastActivityAt: 2 }),
+      }))?.acp).toMatchObject({ ...initial, lastActivityAt: 2 });
+      expect(decisions).toBe(1);
+    });
+  });
+
+  it("releases the row FIFO after a refused commit without replaying its mutation", async () => {
+    await withTestDir({ prefix: "openclaw-acp-meta-refused-" }, async (dir) => {
+      const storePath = path.join(dir, "sessions.json");
+      const scope = {
+        cfg: { session: { store: storePath } } as OpenClawConfig,
+        databasePath: path.join(dir, "state", "openclaw.sqlite"),
+        sessionKey: "agent:codex:acp:refused-commit",
+      };
+      await seedAcpSessionEntry({
+        storePath,
+        sessionKey: scope.sessionKey,
+        entry: { sessionId: "refused-session", updatedAt: 1 },
+      });
+      const initial = {
+        backend: "acpx",
+        agent: "codex",
+        runtimeSessionName: "original",
+        mode: "oneshot" as const,
+        state: "idle" as const,
+        lastActivityAt: 1,
+      };
+      await upsertAcpSessionMeta({ ...scope, mutate: () => initial });
+      let decisions = 0;
+      let refused = false;
+      await expect(upsertAcpSessionMeta({
+        ...scope,
+        assertCommitAllowed: () => {
+          if (decisions) {
+            refused = true;
+            throw new Error("synthetic commit refusal");
+          }
+        },
+        mutate: (current) => {
+          decisions += 1;
+          return { ...current!, runtimeSessionName: "must-not-publish" };
+        },
+      })).rejects.toThrow("synthetic commit refusal");
+      expect(refused).toBe(true);
+      expect(decisions).toBe(1);
+      expect(await readAcpSessionMetaAsync(scope)).toMatchObject(initial);
+      const next = await upsertAcpSessionMeta({
+        ...scope,
+        mutate: (current) => ({ ...current!, lastActivityAt: 2 }),
+      });
+      expect(next?.acp).toMatchObject({ ...initial, lastActivityAt: 2 });
+      expect(decisions).toBe(1);
     });
   });
 });

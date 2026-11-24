@@ -1,4 +1,4 @@
-import { readdirSync } from "node:fs";
+import { mkdirSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { constants, DatabaseSync, StatementSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
@@ -28,6 +28,9 @@ import {
 import { closeOpenClawStateDatabaseAsync, openOpenClawStateDatabase } from "./openclaw-state-db.js";
 import { reconcileOpenClawStateSchemaPublicationAsync } from "./openclaw-state-schema-publication.async.js";
 import { OPENCLAW_STATE_SCHEMA_SQL } from "./openclaw-state-schema.js";
+import { withLegacyWorkerProvisionSource } from "./openclaw-state-db-schema-v40-worker-provision-source.js";
+import { resolveOpenClawStateSqlitePath } from "./openclaw-state-db.paths.js";
+import { withStateMigrationBackupForTest } from "./openclaw-state-schema.test-support.js";
 
 const databases: DatabaseSync[] = [];
 const tempDirs = useAutoCleanupTempDirTracker((cleanup) =>
@@ -368,3 +371,72 @@ describe("shared state schema publication worker", () => {
     }
   });
 });
+
+// Real registered runtime admission; only predecessor bytes and failure I/O are synthetic.
+it.each(["absent", "empty", "populated", "publication failure"] as const)(
+  "migrates shared 39→40 with %s worker custody",
+  async (kind) => {
+    const options = { env: { OPENCLAW_STATE_DIR: tempDirs.make("state-v39-provision-") } };
+    const pathname = resolveOpenClawStateSqlitePath(options.env);
+    mkdirSync(path.dirname(pathname), { recursive: true });
+    {
+      using old = new DatabaseSync(pathname);
+      old.exec(withLegacyWorkerProvisionSource(OPENCLAW_STATE_SCHEMA_SQL));
+      old.exec(
+        "PRAGMA user_version=39;" +
+          "INSERT INTO schema_meta(meta_key,role,schema_version,created_at,updated_at) VALUES('primary','global',39,1,1);",
+      );
+      old.prepare("INSERT OR REPLACE INTO config_machine_state(state_key,value_json,updated_at_ms) VALUES(?,?,1)").run(CONTENT_VERSION_KEY, "39");
+      if (kind === "absent") {
+        old.exec("DROP TABLE worker_environments");
+      } else if (kind !== "empty") {
+        for (const [id, state, epoch, lease] of [
+          ["uncertain", "requested", 0, null],
+          ["bootstrap", "bootstrapping", 0, "lease-bootstrap"],
+          ["owned", "ready", 2, "lease-owned"],
+        ] as const) {
+          old.prepare(
+            "INSERT INTO worker_environments(environment_id,provider_id,profile_id,profile_snapshot_json,provision_operation_id,state,owner_epoch,lease_id,created_at_ms,updated_at_ms,state_changed_at_ms) VALUES(?,'synthetic','profile','{}',?,?,?,?,1,1,1)",
+          ).run(id, id, state, epoch, lease);
+        }
+      }
+      if (kind === "publication failure") {
+        old.exec("CREATE TRIGGER refuse_v40 BEFORE UPDATE ON schema_meta BEGIN SELECT RAISE(ABORT,'synthetic v40 publication failure'); END");
+      }
+    }
+    await withStateMigrationBackupForTest(options, async () => {
+      try {
+        if (kind === "publication failure") {
+          expect(() => openOpenClawStateDatabase(options)).toThrow("synthetic v40 publication failure");
+        } else {
+          openOpenClawStateDatabase(options);
+        }
+      } finally {
+        await closeOpenClawStateDatabaseAsync();
+      }
+    });
+    using observed = new DatabaseSync(pathname);
+    expect(observed.prepare("PRAGMA user_version").get()).toEqual({
+      user_version: kind === "publication failure" ? 39 : 40,
+    });
+    expect(observed.prepare("SELECT schema_version FROM schema_meta WHERE meta_key='primary'").get()).toEqual({
+      schema_version: kind === "publication failure" ? 39 : 40,
+    });
+    if (kind === "publication failure") {
+      expect(observed.prepare("SELECT name FROM pragma_table_info('worker_environments') WHERE name='provision_source_json'").all()).toEqual([]);
+      expect(observed.prepare("SELECT environment_id,lease_id,owner_epoch FROM worker_environments ORDER BY environment_id").all()).toEqual([
+        { environment_id: "bootstrap", lease_id: "lease-bootstrap", owner_epoch: 0 },
+        { environment_id: "owned", lease_id: "lease-owned", owner_epoch: 2 },
+        { environment_id: "uncertain", lease_id: null, owner_epoch: 0 },
+      ]);
+    } else if (kind === "empty") {
+      expect(observed.prepare("SELECT * FROM worker_environments").all()).toEqual([]);
+    } else if (kind === "populated") {
+      expect(observed.prepare("SELECT environment_id,lease_id,owner_epoch,provision_source_json FROM worker_environments ORDER BY environment_id").all()).toEqual([
+        { environment_id: "bootstrap", lease_id: "lease-bootstrap", owner_epoch: 0, provision_source_json: '{"kind":"unavailable"}' },
+        { environment_id: "owned", lease_id: "lease-owned", owner_epoch: 2, provision_source_json: null },
+        { environment_id: "uncertain", lease_id: null, owner_epoch: 0, provision_source_json: '{"kind":"unavailable"}' },
+      ]);
+    }
+  },
+);

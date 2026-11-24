@@ -2,6 +2,7 @@ import type { AdmittedRunOperatorAuthority } from "../../../agents/admitted-run-
 import type { AutoFallbackPrimaryProbe } from "../../../agents/agent-scope.js";
 import type { ExecToolRoutingDefaults } from "../../../agents/bash-tools.exec-routing.types.js";
 import type { CliSessionBindingFacts } from "../../../agents/cli-runner/session-binding.types.js";
+import type { AgentRunExecutionContext } from "../../../agents/command/execution-context.types.js";
 import type { QueuedAgentRunParams } from "../../../agents/command/queued-run-params.types.js";
 import type { CurrentInboundPromptContext } from "../../../agents/internal-runtime-context.js";
 import type { ModelFallbackRouteResolution } from "../../../agents/model-fallback.types.js";
@@ -14,7 +15,7 @@ import type { ChannelAdmissionEvidence } from "../../../channels/message-access/
 import type { PrepareAssistantTranscriptMessage } from "../../../config/sessions/transcript-assistant-delivery.js";
 import type { ReplyToMode } from "../../../config/types.base.js";
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
-import type { CronCreatorAuthorityRunScope as CronCreatorAuthorityCapability } from "../../../gateway/cron-creator-authority-grant.js";
+import type { CronCreatorAuthorityRunScope as CronCreatorAuthorityCapability } from "../../../gateway/cron-creator-authority-grant.types.js";
 import type { GatewayLocalUserIngress } from "../../../gateway/local-user-ingress.js";
 import type { MediaFact } from "../../../media/media-facts.js";
 import type { PromptImageOrderEntry } from "../../../media/prompt-image-order.js";
@@ -155,7 +156,7 @@ export type FollowupRunPayload = {
   originatingReplyToMode?: ReplyToMode;
   /** Chat type for context-aware threading (e.g., DM vs channel). */
   originatingChatType?: string;
-  run: QueuedAgentRunParams & {
+  run: QueuedAgentRunParams & Pick<AgentRunExecutionContext, "executionAgentsRootDir"> & {
     scheduledAutomation?: ScheduledSessionAutomation;
     bootstrapContextMode?: GetReplyOptions["bootstrapContextMode"];
     internalEventExecution?: SessionEventExecution;
@@ -179,13 +180,6 @@ export type FollowupRunPayload = {
     /** Inline choice stays on this run; omission follows the live session preference. */
     traceLevelOverride?: TraceLevel;
     sessionFile: string;
-    /**
-     * Selected execution project root whose `AGENTS.md` layers after the canonical
-     * agent bootstrap. Derived from the creation-validated `spawnedBy` + `projectId` +
-     * `spawnedCwd` triple, so an unregistered `cwd` and a managed worktree checkout
-     * never acquire this layer.
-     */
-    executionAgentsRootDir?: string;
     config: OpenClawConfig;
     provider: string;
     model: string;

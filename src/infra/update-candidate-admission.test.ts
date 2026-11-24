@@ -118,9 +118,12 @@ beforeEach(async () => {
   spawned = createDeferredCore();
   mocks.spawn.mockImplementation((_command: string, args: string[], options: SpawnOptions) => {
     child = new ChildProcess();
-    Object.defineProperty(child, "pid", { value: 654 });
-    child.stdout = new PassThrough();
-    child.stderr = new PassThrough();
+    Object.defineProperties(child, {
+      pid: { value: 654 },
+      stdin: { value: null },
+      stdout: { value: new PassThrough() },
+      stderr: { value: new PassThrough() },
+    });
     childEnv = options.env ?? {};
     contextPath = args[args.indexOf("--context") + 1]!;
     observedContext = JSON.parse(fsSync.readFileSync(contextPath, "utf8"));
@@ -388,23 +391,32 @@ it("cleans the private context when spawning the candidate fails", async () => {
 // Missing opt-in assets are SKIPPED/UNRUN, never positive protocol evidence.
 // This Linux route uses the separately admitted RO D chunk/native-package mounts.
 const installedDModule = process.env.OPENCLAW_QA_INSTALLED_D_ADMISSION_MODULE;
+const installedDRoot = process.env.OPENCLAW_QA_INSTALLED_D_ROOT;
+const installedDExport = process.env.OPENCLAW_QA_INSTALLED_D_ADMISSION_EXPORT;
 const builtCandidateRoot = process.env.OPENCLAW_QA_BUILT_CANDIDATE_ROOT;
 const admittedNode = process.env.OPENCLAW_QA_ADMISSION_NODE;
-it.skipIf(!installedDModule || !builtCandidateRoot || !admittedNode)(
+it.skipIf(!installedDModule)(
   "crosses actual installed D admission into the normal built candidate (opt-in)",
   async () => {
     expect(process.platform).toBe("linux");
-    for (const input of [installedDModule, builtCandidateRoot, admittedNode]) {
+    expect(installedDExport, "D must identify the actual built admission export").toBeTruthy();
+    for (const input of [installedDModule, installedDRoot, builtCandidateRoot, admittedNode]) {
+      expect(input, "Missing explicit D/build handoff input").toBeTruthy();
       expect(path.isAbsolute(input!)).toBe(true);
       await fs.access(input!); // An enabled but unavailable route is a setup failure, not a skip.
     }
-    expect(path.basename(installedDModule!)).toBe("update-candidate-admission-DEWiGlpZ.mjs");
+    const installed = JSON.parse(await fs.readFile(path.join(installedDRoot!, "package.json"), "utf8"));
+    expect(installed.version).toBe("2026.11.1");
+    expect(installed.openclaw.schemaVersions).toEqual({ state: 39, agent: 41 });
+    expect((await fs.realpath(installedDModule!)).startsWith(
+      (await fs.realpath(installedDRoot!)) + path.sep,
+    )).toBe(true);
     const manifest = JSON.parse(
       await fs.readFile(path.join(builtCandidateRoot!, "package.json"), "utf8"),
     );
     expect(manifest.openclaw.updateAdmissionProtocol).toBe(1);
     expect(manifest.openclaw.updatePreflightProtocol).toBe(1);
-    expect(manifest.openclaw.schemaVersions).toEqual({ state: 39, agent: 41 });
+    expect(manifest.openclaw.schemaVersions).toEqual({ state: 40, agent: 43 });
     // Executable observer must stay on the admitted owned filesystem, not /tmp noexec.
     const sandbox = tempDirs.make("real-D-cell-");
     const state = path.join(sandbox, "state");
@@ -417,14 +429,14 @@ it.skipIf(!installedDModule || !builtCandidateRoot || !admittedNode)(
     const configPath = path.join(state, "openclaw.json");
     await fs.writeFile(
       path.join(installation, "package.json"),
-      JSON.stringify({ name: "openclaw", version: "2026.10.8" }),
+      JSON.stringify({ name: "openclaw", version: "2026.11.1" }),
     );
     const wireContext: UpdateAdmissionContext = {
       ...context,
       installation: {
         root: installation,
         canonicalRoot: installation,
-        version: "2026.10.8",
+        version: "2026.11.1",
         installKind: "package",
         packageManager: "pnpm",
       },
@@ -442,7 +454,7 @@ it.skipIf(!installedDModule || !builtCandidateRoot || !admittedNode)(
         timeoutMs: 20_000,
       },
       run: { id: "synthetic-D-built-candidate" },
-      supervisor: { version: "2026.10.8", host: "synthetic", pid: 123 },
+      supervisor: { version: "2026.11.1", host: "synthetic", pid: 123 },
     };
     // Explicit environment only: no parent selectors, credentials, NODE_OPTIONS or Vitest preload.
     const cleanEnv = {
@@ -524,7 +536,11 @@ it.skipIf(!installedDModule || !builtCandidateRoot || !admittedNode)(
       }
       const databasePath = path.join(input.cleanEnv.OPENCLAW_STATE_DIR, 'state', 'openclaw.sqlite');
       const databaseBefore = input.newerSchema ? await fs.readFile(databasePath) : null;
-      const { runUpdateCandidateAdmission } = await import(pathToFileURL(input.module).href);
+      const installedModule = await import(pathToFileURL(input.module).href);
+      const runUpdateCandidateAdmission = installedModule[input.exportName];
+      if (typeof runUpdateCandidateAdmission !== 'function') {
+        throw new Error('D did not supply the exact built admission API export');
+      }
       if (process.versions.node !== '26.12.1') throw new Error('Expected admitted Node26.12.1');
       const result = await runUpdateCandidateAdmission({ candidateRoot: input.candidate,
         context: input.context, env: input.driverEnv, nodeRunner: input.observer, timeoutMs: 20000 });
@@ -557,6 +573,7 @@ it.skipIf(!installedDModule || !builtCandidateRoot || !admittedNode)(
         inputPath,
         JSON.stringify({
           module: installedDModule,
+          exportName: installedDExport,
           candidate,
           context: wireContext,
           cleanEnv,
@@ -665,7 +682,7 @@ it.skipIf(!installedDModule || !builtCandidateRoot || !admittedNode)(
         }
       }
       expect(observed.result.verdict?.facts.candidateVersion).toBe(manifest.version);
-      expect(observed.result.verdict?.facts.installedVersion).toBe("2026.10.8");
+      expect(observed.result.verdict?.facts.installedVersion).toBe("2026.11.1");
       expect(await fs.readFile(configPath, "utf8")).toBe(source);
     }
     for (const [kind, protocol, output, reason] of [

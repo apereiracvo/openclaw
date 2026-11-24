@@ -1,7 +1,12 @@
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import { afterEach, expect, it, vi } from "vitest";
 import { readAcpSessionMetaAsync, upsertAcpSessionMeta } from "../../acp/runtime/session-meta.js";
 import { clearRuntimeConfigSnapshot, setRuntimeConfigSnapshot } from "../../config/config.js";
-import { replaceSessionEntry } from "../../config/sessions/session-accessor.js";
+import {
+  loadTranscriptEventsSync,
+  replaceSessionEntry,
+} from "../../config/sessions/session-accessor.js";
+import { listSessionPendingInputs } from "../../config/sessions/session-accessor.pending-inputs.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { createAgentTurnTestContext } from "../../gateway/agent-turn/agent-run-dispatch.test-support.js";
 import {
@@ -14,6 +19,7 @@ import {
   createContext,
   createOperatorClient,
 } from "../../gateway/server-plugin-in-process-dispatch.test-support.js";
+import { loadSessionEntryAsync } from "../../gateway/session-entry-load.test-support.js";
 import { bindSessionRowProjection } from "../../gateway/session-row-projection-access.js";
 import { createSessionRowProjection } from "../../gateway/session-row-projection.js";
 import { withPluginRuntimeGatewayRequestScope } from "../../plugins/runtime/gateway-request-scope.js";
@@ -28,6 +34,7 @@ import { captureRequesterOrigin } from "../requester-origin.js";
 import { readFollowupRequest } from "../subagents/completion/session-followup-completion.js";
 import type { FollowupCompletionOwner } from "../subagents/completion/session-followup-completion.types.js";
 import { withGatewayToolCallerIdentity } from "./gateway-caller-context.js";
+import { callAgentToolGatewayRequest } from "./in-process-gateway.js";
 import { createSessionsSendTool } from "./sessions-send-tool.js";
 
 const inference = vi.hoisted(() =>
@@ -44,7 +51,7 @@ afterEach(() => {
   clearRuntimeConfigSnapshot();
 });
 
-it.each(["allowed", "revoked", "replaced"] as const)(
+it.each(["allowed", "revoked", "replaced", "lost-ack"] as const)(
   "admits a delayed ACP result only under current parent custody: %s",
   async (boundary) => {
     await withOpenClawTestState(
@@ -190,12 +197,31 @@ it.each(["allowed", "revoked", "replaced"] as const)(
         const releaseChild = createDeferredCore();
         const finished = createDeferredCore();
         const admissions: string[] = [];
+        const childRunIds: string[] = [];
+        let lostAcknowledgments = 0;
+        const transport: typeof callAgentToolGatewayRequest = async <T>(
+          request: Parameters<typeof callAgentToolGatewayRequest>[0],
+        ) => {
+          const result = await callAgentToolGatewayRequest<T>(request);
+          const params = asOptionalRecord(request.params);
+          if (boundary === "lost-ack" && request.method === "agent" &&
+              params?.sessionKey === childKey) {
+            // The actual Gateway already accepted this exact original completion owner.
+            const runId = typeof params.idempotencyKey === "string" ? params.idempotencyKey : "";
+            completion = readFollowupRequest(runId, childKey)?.completion;
+            expect(completion?.accepted).toBe(true);
+            lostAcknowledgments += 1;
+            throw new Error("Synthetic transport lost the original accepted ACK");
+          }
+          return result;
+        };
         let completion: FollowupCompletionOwner | undefined;
         let invocationOpen = true;
         const resultText = "Synthetic completed ACP follow-up result";
         inference.mockImplementation(async (options) => {
           options.abortSignal?.throwIfAborted();
           if (options.sessionKey === childKey) {
+            childRunIds.push(options.runId ?? "");
             const request = readFollowupRequest(options.runId ?? "", childKey);
             completion = request?.completion;
             if (!completion) {
@@ -239,6 +265,7 @@ it.each(["allowed", "revoked", "replaced"] as const)(
                       config: cfg,
                       agentId: "main",
                       agentSessionKey: parentKey,
+                      ...(boundary === "lost-ack" ? { callGateway: transport } : {}),
                     }).execute("acp-followup", {
                       sessionKey: childKey,
                       message: "Continue the completed run",
@@ -247,11 +274,16 @@ it.each(["allowed", "revoked", "replaced"] as const)(
                 ),
               ),
           );
-          expect(sent.details, JSON.stringify(sent.details)).toMatchObject({
-            status: "accepted",
-            delivery: { status: "pending" },
-          });
+          expect(sent.details, JSON.stringify(sent.details)).toMatchObject(
+            boundary === "lost-ack"
+              ? { status: "error", sentBeforeError: true }
+              : { status: "accepted", delivery: { status: "pending" } },
+          );
+          expect(lostAcknowledgments).toBe(boundary === "lost-ack" ? 1 : 0);
           await childStarted.promise;
+          expect(completion?.accepted).toBe(true);
+          expect(completion?.request.runId).toBe(childRunIds[0]);
+          expect(sent.details).toMatchObject({ runId: childRunIds[0] });
           invocationOpen = false;
           source.release();
           device.release();
@@ -266,10 +298,41 @@ it.each(["allowed", "revoked", "replaced"] as const)(
           releaseChild.resolve();
           await finished.promise;
           await work.drain();
-          if (boundary === "allowed") {
+          expect(childRunIds).toHaveLength(1);
+          expect(childRunIds[0]).toBeTruthy();
+          // Admission settling must not create another run or duplicate parent completion.
+          expect(
+            inference.mock.calls.every(
+              ([options]) => options.sessionKey === childKey || options.sessionKey === parentKey,
+            ),
+          ).toBe(true);
+          if (boundary === "allowed" || boundary === "lost-ack") {
             expect(admissions).toEqual([expect.stringContaining(resultText)]);
           } else {
             expect(admissions).toEqual([]);
+          }
+          if (boundary === "revoked") {
+            const target = {
+              agentId: "main",
+              sessionKey: parentKey,
+              sessionId: parent.sessionId,
+              storePath: (await loadSessionEntryAsync(parentKey, { agentId: "main" })).storePath,
+            };
+            expect(
+              loadTranscriptEventsSync(target).filter((event) =>
+                JSON.stringify(event).includes("withheld:"),
+              ),
+            ).toHaveLength(1);
+            expect((await listSessionPendingInputs(target)).items).toEqual(
+              expect.arrayContaining([
+                expect.objectContaining({
+                  state: "cancelled",
+                  message: expect.objectContaining({
+                    content: expect.stringContaining(resultText),
+                  }),
+                }),
+              ]),
+            );
           }
         } finally {
           releaseChild.resolve();

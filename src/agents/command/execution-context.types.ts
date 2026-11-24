@@ -26,7 +26,7 @@ import type { QueuedAgentRunParams } from "./queued-run-params.types.js";
 
 export type AgentRunClientContext = Pick<
   QueuedAgentRunParams,
-  "clientCaps" | "bootstrapUserProfileId" | "gatewayUiCommandTarget"
+  "clientCaps" | "bootstrapUserProfileId" | "sessionUserProfileId" | "gatewayUiCommandTarget"
 > & {
   /** Host-admitted dashboard authoring without an originating inline renderer. */
   pinnedWidgetAuthoring?: boolean;
@@ -125,10 +125,10 @@ type AgentRunInputContext = Pick<
   bootstrapWorkspaceDir?: string;
   agentDir?: string;
   /**
-   * Selected execution project root whose `AGENTS.md` layers after the canonical
-   * agent bootstrap. Set only from creation-validated `spawnedBy` + `projectId` +
-   * `spawnedCwd` provenance without a managed worktree; it never becomes the run's
-   * agent workspace.
+   * Admitted selected non-managed-worktree project root for an AGENTS-only layer
+   * after primary agent bootstrap. Prepared from the nonempty creation-validated
+   * `spawnedBy` + `projectId` + `spawnedCwd` triple, never rederived from cwd.
+   * This recorded input grants no authority and never selects the primary workspace.
    */
   executionAgentsRootDir?: string;
   /**

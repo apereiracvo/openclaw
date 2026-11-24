@@ -1,8 +1,10 @@
+import fs from "node:fs/promises";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { createTempDirTracker } from "../../../test/helpers/temp-dir.js";
 import type { SessionEntry } from "../../config/sessions.js";
 import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
+import type { FsSafeFilesystemReply } from "../../infra/fs-safe-copy-worker-contract.js";
 import { parseAgentSessionKey } from "../../routing/session-key.js";
 import { createReplyOperation } from "../../sessions/session-controller.js";
 import { captureSessionTarget } from "../../sessions/session-controller.lifecycle.js";
@@ -247,6 +249,7 @@ export function registerPreparedReplyWorkspaceCases({
       updatedAt: 1,
       spawnedCwd: "/tmp/session-repo",
       spawnedBy: "agent:default:main",
+      projectId: "recorded-project",
     };
     await runPrepared({
       cfg: {
@@ -262,7 +265,84 @@ export function registerPreparedReplyWorkspaceCases({
           : undefined,
     });
 
-    expect(requireRunReplyAgentCall().followupRun.run.cwd).toBe(expected);
+    const run = requireRunReplyAgentCall().followupRun.run;
+    expect(run.cwd).toBe(expected);
+    expect(run.executionAgentsRootDir).toBe(storedCwd === null ? undefined : expected);
+  });
+
+  it("feeds actual prepared provenance into real bootstrap reads without project identity leakage", async () => {
+    const root = replyRunTempDirs.make("prepared-project-bootstrap-");
+    const canonical = path.join(root, "agent");
+    const project = path.join(root, "project");
+    await fs.mkdir(canonical);
+    await fs.mkdir(project);
+    await fs.writeFile(path.join(canonical, "AGENTS.md"), "Canonical prepared instructions");
+    await fs.writeFile(path.join(canonical, "SOUL.md"), "Canonical prepared identity");
+    await fs.writeFile(path.join(project, "AGENTS.md"), "Selected prepared instructions");
+    for (const name of ["USER.md", "SOUL.md", "MEMORY.md", "BOOTSTRAP.md"]) {
+      await fs.writeFile(path.join(project, name), "PRIVATE SELECTED " + name);
+    }
+    const [{ prepareEmbeddedAttemptBootstrap }, filesystemWorker] = await Promise.all([
+      import("../../agents/embedded-agent-runner/run/attempt-bootstrap-prepare.js"),
+      import("../../infra/fs-safe-filesystem-worker.js"),
+    ]);
+    const contents: string[] = [];
+    const runFilesystemTask = filesystemWorker.runFsSafeFilesystemTask;
+    // Descriptor reads execute in the native worker, not this transformed module realm.
+    // Delegate each real operation once and observe its successful bytes before filtering.
+    const observer = vi.spyOn(filesystemWorker, "runFsSafeFilesystemTask").mockImplementation(
+      new Proxy(runFilesystemTask, {
+        apply(target, thisArg, args) {
+          const pending: Promise<FsSafeFilesystemReply> = Reflect.apply(target, thisArg, args);
+          return pending.then((reply) => {
+            if (reply.type === "workspace-read" && reply.result.ok) {
+              contents.push(reply.result.content);
+            }
+            return reply;
+          });
+        },
+      }),
+    );
+    try {
+      const cfg = {
+        agents: {
+          defaults: { contextInjection: "always" as const },
+          entries: { default: { workspace: canonical } },
+        },
+      };
+      await runPrepared({
+        cfg,
+        workspaceDir: canonical,
+        sessionEntry: {
+          sessionId: "session-1",
+          updatedAt: 1,
+          spawnedBy: "agent:default:main",
+          projectId: "selected",
+          spawnedCwd: project,
+        },
+      });
+      const run = requireRunReplyAgentCall().followupRun.run;
+      expect(run.executionAgentsRootDir).toBe(project);
+      const result = await prepareEmbeddedAttemptBootstrap({
+        attempt: { ...run, config: cfg, bootstrapWorkspaceDir: canonical, trigger: "user" },
+        setup: {
+          resolvedWorkspace: run.workspaceDir,
+          effectiveWorkspace: run.workspaceDir,
+          sessionAgentId: "default",
+        },
+        hasReadTool: true,
+        isRawModelRun: false,
+      });
+      expect(result.contextFiles).toEqual(expect.arrayContaining([
+        expect.objectContaining({ path: path.join(canonical, "SOUL.md"), content: "Canonical prepared identity" }),
+        expect.objectContaining({ path: path.join(project, "AGENTS.md"), content: "Selected prepared instructions" }),
+      ]));
+      expect(contents).toContain("Canonical prepared identity");
+      expect(contents.filter((content) => content === "Selected prepared instructions")).toHaveLength(1);
+      expect(contents.join("\n")).not.toContain("PRIVATE SELECTED");
+    } finally {
+      observer.mockRestore();
+    }
   });
 
   // A project root may only layer project instructions when sessions.create
@@ -302,9 +382,44 @@ export function registerPreparedReplyWorkspaceCases({
       projectId: "project-1",
       spawnedCwd: "/tmp/project-repo",
       worktree: undefined,
-      // A dashboard project session already runs from the project root, so its
-      // AGENTS.md is canonical bootstrap and must not layer a second time.
+      // Native execution-project AGENTS remains separate from this selected fact.
       expectedWorkspaceDir: "/tmp/project-repo",
+      expected: undefined,
+    },
+    {
+      name: "blank lineage",
+      spawnedBy: "   ",
+      projectId: "project-1",
+      spawnedCwd: "/tmp/project-repo",
+      worktree: undefined,
+      expectedWorkspaceDir: "/tmp/project-repo",
+      expected: undefined,
+    },
+    {
+      name: "blank project",
+      spawnedBy: "agent:default:main",
+      projectId: "   ",
+      spawnedCwd: "/tmp/project-repo",
+      worktree: undefined,
+      expectedWorkspaceDir: "/tmp/project-repo",
+      expected: undefined,
+    },
+    {
+      name: "blank cwd",
+      spawnedBy: "agent:default:main",
+      projectId: "project-1",
+      spawnedCwd: "   ",
+      worktree: undefined,
+      expectedWorkspaceDir: "/tmp/agent-workspace",
+      expected: undefined,
+    },
+    {
+      name: "missing cwd",
+      spawnedBy: "agent:default:main",
+      projectId: "project-1",
+      spawnedCwd: undefined,
+      worktree: undefined,
+      expectedWorkspaceDir: "/tmp/agent-workspace",
       expected: undefined,
     },
     {

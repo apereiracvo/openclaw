@@ -5,10 +5,11 @@ import { useAutoCleanupTempDirTracker } from "../../../../test/helpers/temp-dir.
 import { upsertSessionEntryCore } from "../../../config/sessions/session-accessor.js";
 import type { AgentBootstrapHookContext } from "../../../hooks/internal-hooks.js";
 import { registerInternalHook, unregisterInternalHook } from "../../../hooks/internal-hooks.js";
+import type { FsSafeFilesystemReply } from "../../../infra/fs-safe-copy-worker-contract.js";
+import * as filesystemWorker from "../../../infra/fs-safe-filesystem-worker.js";
 import { withOpenClawTestState } from "../../../test-utils/openclaw-test-state.js";
 import { FULL_BOOTSTRAP_COMPLETED_CUSTOM_TYPE } from "../../bootstrap-files.js";
 import { SessionManager } from "../../sessions/session-manager.js";
-import * as workspaceBootstrapRead from "../../workspace-bootstrap-read.js";
 import { MAX_WORKSPACE_BOOTSTRAP_FILE_BYTES } from "../../workspace-bootstrap-read.js";
 import * as workspacePersonalBootstrap from "../../workspace-personal-bootstrap.js";
 import * as workspaceStateRead from "../../workspace-state-read.js";
@@ -36,6 +37,14 @@ async function makeWorkspace(label: string, files: Record<string, string> = {}):
     await fs.writeFile(path.join(workspace, name), content);
   }
   return workspace;
+}
+
+/** Minimal linked-checkout metadata: the checkout shares the source repository's common dir. */
+async function linkCheckout(source: string, checkout: string) {
+  const gitDir = path.join(source, ".git", "worktrees", path.basename(checkout));
+  await fs.mkdir(gitDir, { recursive: true });
+  await fs.writeFile(path.join(gitDir, "commondir"), path.join(source, ".git"));
+  await fs.writeFile(path.join(checkout, ".git"), `gitdir: ${gitDir}\n`);
 }
 
 describe("prepareEmbeddedAttemptBootstrap", () => {
@@ -166,49 +175,62 @@ describe("prepareEmbeddedAttemptBootstrap", () => {
     },
   );
 
-  it("layers execution project instructions after agent bootstrap files", async () => {
-    const agentWorkspace = await makeWorkspace("agent-workspace", {
-      "AGENTS.md": "Canonical agent instructions",
-      "SOUL.md": "Canonical agent soul",
-    });
-    const sessionWorkspace = await makeWorkspace("session-workspace", {
-      "AGENTS.md": "Execution project context",
-      "SOUL.md": "Execution soul must stay private",
-    });
+  it.each(["unrooted", "project worktree", "workspaceOnly"] as const)(
+    "layers execution project instructions after agent bootstrap files (%s)",
+    async (kind) => {
+      const agentWorkspace = await makeWorkspace("agent-workspace", {
+        "AGENTS.md": "Canonical agent instructions",
+        "SOUL.md": "Canonical agent soul",
+      });
+      const sessionWorkspace = await makeWorkspace("session-workspace", {
+        "AGENTS.md": "Execution project context",
+        "SOUL.md": "Execution soul must stay private",
+      });
 
-    const result = await prepare(agentWorkspace, sessionWorkspace, {
-      attempt: { executionAgentsRootDir: sessionWorkspace },
-    });
-    const executionAgentsIndex = result.contextFiles.findIndex(
-      (file) => file.path === path.join(sessionWorkspace, "AGENTS.md"),
-    );
-    const lastAgentFileIndex = result.contextFiles.findLastIndex((file) =>
-      file.path.startsWith(`${agentWorkspace}${path.sep}`),
-    );
+      const result = await prepare(agentWorkspace, sessionWorkspace, {
+        attempt:
+          kind === "project worktree"
+            ? { sessionRoot: sessionWorkspace, requireWorkspaceOnly: true }
+            : kind === "workspaceOnly"
+              ? {
+                  config: {
+                    agents: { entries: { main: { workspace: agentWorkspace } } },
+                    tools: { fs: { workspaceOnly: true } },
+                  },
+                }
+              : {},
+      });
+      const executionAgentsIndex = result.contextFiles.findIndex(
+        (file) => file.path === path.join(sessionWorkspace, "AGENTS.md"),
+      );
+      const lastAgentFileIndex = result.contextFiles.findLastIndex((file) =>
+        file.path.startsWith(`${agentWorkspace}${path.sep}`),
+      );
 
-    expect(executionAgentsIndex).toBeGreaterThan(lastAgentFileIndex);
-    expect(
-      result.bootstrapInjectionStats.filter((file) => file.name === "AGENTS.md"),
-    ).toMatchObject([
-      {
-        path: path.join(agentWorkspace, "AGENTS.md"),
-        origin: { kind: "agent-workspace", rootPath: agentWorkspace },
-      },
-      {
-        path: path.join(sessionWorkspace, "AGENTS.md"),
-        origin: { kind: "execution-project", rootPath: sessionWorkspace },
-      },
-    ]);
-    expect(result.contextFiles[executionAgentsIndex]).toEqual(
-      instructions(sessionWorkspace, "Execution project context"),
-    );
-    expect(result.contextFiles).toContainEqual(
-      contextFile(path.join(agentWorkspace, "SOUL.md"), "Canonical agent soul"),
-    );
-    expect(result.contextFiles).not.toContainEqual(
-      expect.objectContaining({ path: path.join(sessionWorkspace, "SOUL.md") }),
-    );
-  });
+      expect(executionAgentsIndex).toBeGreaterThan(lastAgentFileIndex);
+      expect(
+        result.bootstrapInjectionStats.filter((file) => file.name === "AGENTS.md"),
+      ).toMatchObject([
+        {
+          path: path.join(agentWorkspace, "AGENTS.md"),
+          origin: { kind: "agent-workspace", rootPath: agentWorkspace },
+        },
+        {
+          path: path.join(sessionWorkspace, "AGENTS.md"),
+          origin: { kind: "execution-project", rootPath: sessionWorkspace },
+        },
+      ]);
+      expect(result.contextFiles[executionAgentsIndex]).toEqual(
+        instructions(sessionWorkspace, "Execution project context"),
+      );
+      expect(result.contextFiles).toContainEqual(
+        contextFile(path.join(agentWorkspace, "SOUL.md"), "Canonical agent soul"),
+      );
+      expect(result.contextFiles).not.toContainEqual(
+        expect.objectContaining({ path: path.join(sessionWorkspace, "SOUL.md") }),
+      );
+    },
+  );
 
   it("layers a selected project root after agent bootstrap for a spawned project child", async () => {
     // A visible sessions_spawn(projectId) child runs from its creation-validated
@@ -276,13 +298,21 @@ describe("prepareEmbeddedAttemptBootstrap", () => {
       await fs.writeFile(path.join(projectRoot, name), `Project ${name} leaked to hooks`);
     }
     const readContents: string[] = [];
-    const readBootstrapFile = workspaceBootstrapRead.readWorkspaceBootstrapFile;
-    vi.spyOn(workspaceBootstrapRead, "readWorkspaceBootstrapFile").mockImplementation(
-      async (fd) => {
-        const content = await readBootstrapFile(fd);
-        readContents.push(content);
-        return content;
-      },
+    const runFilesystemTask = filesystemWorker.runFsSafeFilesystemTask;
+    // Forks dispatch descriptor reads into the native filesystem worker. Observe its
+    // real reply before bootstrap filtering; preserve every overload and dispatch once.
+    vi.spyOn(filesystemWorker, "runFsSafeFilesystemTask").mockImplementation(
+      new Proxy(runFilesystemTask, {
+        apply(target, thisArg, args) {
+          const pending: Promise<FsSafeFilesystemReply> = Reflect.apply(target, thisArg, args);
+          return pending.then((reply) => {
+            if (reply.type === "workspace-read" && reply.result.ok) {
+              readContents.push(reply.result.content);
+            }
+            return reply;
+          });
+        },
+      }),
     );
     const hookEvents: { workspaceDir: string; contents: string }[] = [];
     const handler = (event: { context: unknown }) => {
@@ -316,25 +346,69 @@ describe("prepareEmbeddedAttemptBootstrap", () => {
     }
   });
 
-  it("reuses unchanged canonical agent files while layering a project root", async () => {
+  it("freshly reads independent loads and prepares each admitted instruction source once", async () => {
     const agentWorkspace = await makeWorkspace("agent-workspace", {
       "AGENTS.md": "Canonical agent instructions",
     });
     const projectRoot = await makeWorkspace("project-root", {
       "AGENTS.md": "Selected project instructions",
     });
-    const readFile = vi.spyOn(workspaceBootstrapRead, "readWorkspaceBootstrapFile");
+    type ReadStage = "warm" | "prepare" | "reload";
+    let stage: ReadStage = "warm";
+    const readEvents: { stage: ReadStage; filePath: string; content: string }[] = [];
+    const canonicalRead = {
+      filePath: path.join(agentWorkspace, "AGENTS.md"),
+      content: "Canonical agent instructions",
+    };
+    const projectRead = {
+      filePath: path.join(projectRoot, "AGENTS.md"),
+      content: "Selected project instructions",
+    };
+    const runFilesystemTask = filesystemWorker.runFsSafeFilesystemTask;
+    // Observe actual successful guarded-read replies, not request or descriptor-attempt counts.
+    vi.spyOn(filesystemWorker, "runFsSafeFilesystemTask").mockImplementation(
+      new Proxy(runFilesystemTask, {
+        apply(target, thisArg, args) {
+          const readStage = stage;
+          const pending: Promise<FsSafeFilesystemReply> = Reflect.apply(target, thisArg, args);
+          return pending.then((reply) => {
+            if (reply.type === "workspace-read" && reply.result.ok) {
+              readEvents.push({
+                stage: readStage,
+                filePath: reply.result.sourceIdentity[0],
+                content: reply.result.content,
+              });
+            }
+            return reply;
+          });
+        },
+      }),
+    );
     await loadWorkspaceBootstrapFiles(agentWorkspace, [DEFAULT_AGENTS_FILENAME]);
-    expect(readFile).toHaveBeenCalledTimes(1);
+    expect(readEvents).toEqual([{ stage: "warm", ...canonicalRead }]);
 
+    stage = "prepare";
     const result = await prepare(agentWorkspace, agentWorkspace, {
       attempt: { cwd: projectRoot, executionAgentsRootDir: projectRoot },
     });
 
-    expect(readFile).toHaveBeenCalledTimes(2);
+    // Independent calls reread; this preparation still consumes primary preload only once.
+    expect(readEvents.filter((entry) => entry.stage === "prepare")).toEqual([
+      { stage: "prepare", ...canonicalRead },
+      { stage: "prepare", ...projectRead },
+    ]);
+    expect(readEvents).toHaveLength(3);
     expect(result.contextFiles).toContainEqual(
       contextFile(path.join(agentWorkspace, "AGENTS.md"), "Canonical agent instructions"),
     );
+    expect(
+      result.contextFiles.filter(
+        (file) => file.path === canonicalRead.filePath || file.path === projectRead.filePath,
+      ),
+    ).toEqual([
+      contextFile(canonicalRead.filePath, canonicalRead.content),
+      contextFile(projectRead.filePath, projectRead.content),
+    ]);
     expect(
       result.bootstrapInjectionStats.filter((file) => file.name === "AGENTS.md"),
     ).toMatchObject([
@@ -347,8 +421,13 @@ describe("prepareEmbeddedAttemptBootstrap", () => {
         origin: { kind: "execution-project", rootPath: projectRoot },
       },
     ]);
-    await loadWorkspaceBootstrapFiles(agentWorkspace, [DEFAULT_AGENTS_FILENAME]);
-    expect(readFile).toHaveBeenCalledTimes(2);
+    stage = "reload";
+    const reloaded = await loadWorkspaceBootstrapFiles(agentWorkspace, [DEFAULT_AGENTS_FILENAME]);
+    expect(readEvents.filter((entry) => entry.stage === "reload")).toEqual([
+      { stage: "reload", ...canonicalRead },
+    ]);
+    expect(readEvents).toHaveLength(4);
+    expect(reloaded).toContainEqual(contextFile(canonicalRead.filePath, canonicalRead.content));
   });
 
   it("does not layer a project root that is the agent workspace under another spelling", async () => {
@@ -390,8 +469,9 @@ describe("prepareEmbeddedAttemptBootstrap", () => {
     expect(withUnregisteredCwd).toEqual(sameWorkspace);
   });
 
-  it("does not layer an unregistered spawned cwd that became the run workspace", async () => {
-    // A run workspace/cwd alone is not selected-project provenance.
+  it("retains native execution-workspace AGENTS without selected-project provenance", async () => {
+    // A run workspace/cwd alone is not selected-project provenance, but T still
+    // admits its native AGENTS-only execution-project context.
     const agentWorkspace = await makeWorkspace("agent-workspace");
     const spawnedCwd = await makeWorkspace("spawned-cwd");
     await fs.writeFile(path.join(agentWorkspace, "AGENTS.md"), "Canonical agent instructions");
@@ -408,7 +488,10 @@ describe("prepareEmbeddedAttemptBootstrap", () => {
     const spawnedAgentsIndex = result.contextFiles.findIndex(
       (file) => file.path === path.join(spawnedCwd, "AGENTS.md"),
     );
-    expect(spawnedAgentsIndex).toBe(-1);
+    expect(spawnedAgentsIndex).toBeGreaterThan(0);
+    expect(result.contextFiles[spawnedAgentsIndex]).toEqual(
+      instructions(spawnedCwd, "Spawned cwd instructions"),
+    );
     for (const name of ["SOUL.md", "MEMORY.md"]) {
       expect(result.contextFiles).toContainEqual(
         expect.objectContaining({
@@ -468,13 +551,21 @@ describe("prepareEmbeddedAttemptBootstrap", () => {
       "BOOTSTRAP.md": "SELECTED PRIVATE SETUP",
     });
     const readContents: string[] = [];
-    const read = workspaceBootstrapRead.readWorkspaceBootstrapFile;
-    vi.spyOn(workspaceBootstrapRead, "readWorkspaceBootstrapFile").mockImplementation(
-      async (fd) => {
-        const content = await read(fd);
-        readContents.push(content);
-        return content;
-      },
+    const runFilesystemTask = filesystemWorker.runFsSafeFilesystemTask;
+    // Forks dispatch descriptor reads into the native filesystem worker. Observe its
+    // real reply before bootstrap filtering; preserve every overload and dispatch once.
+    vi.spyOn(filesystemWorker, "runFsSafeFilesystemTask").mockImplementation(
+      new Proxy(runFilesystemTask, {
+        apply(target, thisArg, args) {
+          const pending: Promise<FsSafeFilesystemReply> = Reflect.apply(target, thisArg, args);
+          return pending.then((reply) => {
+            if (reply.type === "workspace-read" && reply.result.ok) {
+              readContents.push(reply.result.content);
+            }
+            return reply;
+          });
+        },
+      }),
     );
     // Observe real setup/personal preparation entry without replacing either owner.
     const setupRead = vi.spyOn(workspaceStateRead, "readCanonicalWorkspaceStateSnapshot");
@@ -555,14 +646,17 @@ describe("prepareEmbeddedAttemptBootstrap", () => {
     "confined outside layer",
     "confined rootless layer",
     "mismatched root",
+    "blank root",
+    "blank selected fact",
     "absent selected fact",
     "missing owner",
     "no roster",
     "unconfigured owner",
     "alias spelling",
-  ] as const)("retains recorded-root bootstrap for joint %s", async (kind) => {
+  ] as const)("keeps unrelated-root private files out of canonical bootstrap (%s)", async (kind) => {
     const canonical = await makeWorkspace("joint-negative-agent", {
-      "AGENTS.md": "CANONICAL MUST STAY OUT",
+      "AGENTS.md": "Canonical instructions",
+      "SOUL.md": "Canonical soul",
     });
     const recorded = await makeWorkspace("joint-negative-root", {
       "AGENTS.md": "Recorded instructions",
@@ -571,26 +665,44 @@ describe("prepareEmbeddedAttemptBootstrap", () => {
     const outside = await makeWorkspace("joint-negative-outside", {
       "AGENTS.md": "OUTSIDE MUST STAY OUT",
     });
-    let selected = kind === "mismatched root" || kind.startsWith("confined") ? outside : recorded;
+    let selected =
+      kind === "blank selected fact"
+        ? "   "
+        : kind === "mismatched root" || kind.startsWith("confined")
+          ? outside
+          : recorded;
     if (kind === "alias spelling") {
       selected = path.join(outside, "root-alias");
       await fs.symlink(recorded, selected, "dir");
     }
     const readContents: string[] = [];
-    const read = workspaceBootstrapRead.readWorkspaceBootstrapFile;
-    vi.spyOn(workspaceBootstrapRead, "readWorkspaceBootstrapFile").mockImplementation(
-      async (fd) => {
-        const content = await read(fd);
-        readContents.push(content);
-        return content;
-      },
+    const runFilesystemTask = filesystemWorker.runFsSafeFilesystemTask;
+    // Forks dispatch descriptor reads into the native filesystem worker. Observe its
+    // real reply before bootstrap filtering; preserve every overload and dispatch once.
+    vi.spyOn(filesystemWorker, "runFsSafeFilesystemTask").mockImplementation(
+      new Proxy(runFilesystemTask, {
+        apply(target, thisArg, args) {
+          const pending: Promise<FsSafeFilesystemReply> = Reflect.apply(target, thisArg, args);
+          return pending.then((reply) => {
+            if (reply.type === "workspace-read" && reply.result.ok) {
+              readContents.push(reply.result.content);
+            }
+            return reply;
+          });
+        },
+      }),
     );
     const result = await prepare(canonical, recorded, {
       sessionAgentId: kind === "missing owner" ? "" : "helper",
       attempt: {
         sessionKey: "agent:helper:joint-negative",
         cwd: outside,
-        sessionRoot: kind === "confined rootless layer" ? undefined : recorded,
+        sessionRoot:
+          kind === "confined rootless layer"
+            ? undefined
+            : kind === "blank root"
+              ? "   "
+              : recorded,
         executionAgentsRootDir: kind === "absent selected fact" ? undefined : selected,
         requireWorkspaceOnly:
           kind === "explicit confinement" || kind.startsWith("confined") ? true : undefined,
@@ -612,22 +724,26 @@ describe("prepareEmbeddedAttemptBootstrap", () => {
         },
       },
     });
-    expect(result.contextFiles).toContainEqual(instructions(recorded, "Recorded instructions"));
+    expect(result.contextFiles).toContainEqual(instructions(canonical, "Canonical instructions"));
     expect(result.contextFiles).toContainEqual(
+      contextFile(path.join(canonical, "SOUL.md"), "Canonical soul"),
+    );
+    expect(result.contextFiles).not.toContainEqual(
       contextFile(path.join(recorded, "SOUL.md"), "Recorded soul"),
     );
-    expect(result.contextFiles.every((file) => file.path.startsWith(recorded + path.sep))).toBe(
-      true,
+    expect(readContents).not.toContain("Recorded soul");
+    expect(readContents.filter((content) => content === "Recorded instructions")).toHaveLength(
+      kind === "blank root" ? 0 : 1,
     );
-    expect(readContents.filter((content) => content === "Recorded instructions")).toHaveLength(1);
     expect(readContents.join("\n")).not.toContain("MUST STAY OUT");
-    expect(
-      result.bootstrapInjectionStats.some((file) => file.origin?.kind === "execution-project"),
-    ).toBe(false);
+    // Native execution-workspace instructions are distinct from selected-root admission.
+    if (kind !== "blank root") {
+      expect(result.contextFiles).toContainEqual(instructions(recorded, "Recorded instructions"));
+    }
   });
 
   it.each(["present", "missing", "symlink"] as const)(
-    "keeps a rooted worktree's bootstrap inside its checkout (%s)",
+    "keeps a rooted checkout of the agent workspace inside that checkout (%s)",
     async (agents) => {
       const shared = await makeWorkspace("shared", {
         "AGENTS.md": "SHARED INSTRUCTIONS MUST NOT LEAK",
@@ -637,6 +753,7 @@ describe("prepareEmbeddedAttemptBootstrap", () => {
         ...(agents === "present" ? { "AGENTS.md": "Branch instructions" } : {}),
         "SOUL.md": "Branch soul",
       });
+      await linkCheckout(shared, worktree);
       if (agents === "symlink") {
         await fs.symlink(path.join(shared, "AGENTS.md"), path.join(worktree, "AGENTS.md"));
       }
@@ -668,21 +785,6 @@ describe("prepareEmbeddedAttemptBootstrap", () => {
       ).toBe(agents !== "present");
     },
   );
-
-  it("uses task bootstrap when workspaceOnly is configured without a recorded root", async () => {
-    const shared = await makeWorkspace("shared", { "AGENTS.md": "Shared instructions" });
-    const task = await makeWorkspace("task", { "AGENTS.md": "Task instructions" });
-    const result = await prepare(shared, task, {
-      attempt: {
-        config: {
-          agents: { entries: { main: { workspace: shared } } },
-          tools: { fs: { workspaceOnly: true } },
-        },
-      },
-    });
-    expect(result.contextFiles).toContainEqual(instructions(task, "Task instructions"));
-    expect(result.contextFiles).not.toContainEqual(instructions(shared, "Shared instructions"));
-  });
 
   it.each(["none", "full"])("withholds completion for unreadable AGENTS.md (%s)", async (mode) => {
     const unreadable = "x".repeat(MAX_WORKSPACE_BOOTSTRAP_FILE_BYTES + 1);
