@@ -5613,7 +5613,6 @@
 ["src/security/audit-plugins-trust.test.ts","../channels/read-only-account-inspect.js","da22dcbc59fad6842169541f439e9164593e321709566d54f63e8e87a2ed1b5b",1]
 ["src/sessions/provider-review.test.ts","../config/sessions/provider-review-store.js","c522f6274632badbdc40bafbba953f15fdf23403c61e75e6c3fe3eda05d6095a",1]
 ["src/sessions/session-participant-recording.test.ts","../config/sessions/session-accessor.js","c8f0f2e48b9ae2e4d379c50aa11a43a24035772d158b63c239c1974f283d97cd",1]
-["src/sessions/session-state-events.worker-control.test.ts","../config/io.js","00279b48c7e75babca4aa3e904b1b22e2a02662a00509e223c766132d5d49787",1]
 ["src/sessions/session-state-events.worker-control.test.ts","../config/sessions/session-accessor.js","691c76059e9a3b01028e86fbf472aabb9447053a9644529eafcf12385ab92920",1]
 ["src/sessions/session-state-events.worker-control.test.ts","../infra/sqlite-worker-operation-admission.js","ef6f689540934357e1560b99890deb6b1d6cc110202c1fcef8b322bc66fa2d0c",1]
 ["src/sessions/session-state-events.worker-control.test.ts","../state/openclaw-state-worker-context.js","49b626cbe0b93865de5ad5a097dc3e08a61419611926fa798d81058289b0848c",1]
