@@ -18,17 +18,22 @@ import {
   publishStateSchemaVersionAdmission,
 } from "./openclaw-state-db-admission.js";
 import { OPENCLAW_STATE_SCHEMA_VERSION } from "./openclaw-state-db-contract.js";
+import { assertExistingOpenClawStateRuntimeSchema } from "./openclaw-state-db-existing-schema.js";
 import { markCurrentStateSchemaVersion } from "./openclaw-state-db-maintenance.js";
 import { withExistingOpenClawStateSchema } from "./openclaw-state-db-schema-policy.js";
 import {
   assertSupportedStateSchemaVersion,
   CONTENT_VERSION_KEY,
   readStateSchemaContentVersion,
+  readStateSchemaMinReader,
+  readStateSchemaContentVersionRow,
+  readStateSchemaVersionMetadata,
 } from "./openclaw-state-db-schema-version.js";
 import { closeOpenClawStateDatabaseAsync, openOpenClawStateDatabase } from "./openclaw-state-db.js";
 import { reconcileOpenClawStateSchemaPublicationAsync } from "./openclaw-state-schema-publication.async.js";
+import { resolveStateSchemaVersionToPublish } from "./openclaw-state-schema-publication.js";
 import { OPENCLAW_STATE_SCHEMA_SQL } from "./openclaw-state-schema.js";
-import { withLegacyWorkerProvisionSource } from "./openclaw-state-db-schema-v40-worker-provision-source.js";
+import { getOpenClawStatePredecessorSchema } from "./openclaw-state-schema-runtime.js";
 import { resolveOpenClawStateSqlitePath } from "./openclaw-state-db.paths.js";
 import { withStateMigrationBackupForTest } from "./openclaw-state-schema.test-support.js";
 
@@ -79,6 +84,32 @@ const read = (database: DatabaseSync, published?: number) =>
   runSqliteReadOperationSync(database, () => readStateSchemaContentVersion(database, published));
 
 describe("shared-state content version facts", () => {
+  it.each(["absent table", "absent row", "present row"] as const)(
+    "reads the previous writer with content metadata (%s) without caching row values",
+    (content) => {
+      const database = openDatabase(content === "present row" ? { marker: 11 } : {});
+      if (content === "absent table") {
+        database.exec("DROP TABLE config_machine_state");
+      }
+      database.exec(`
+        CREATE TABLE schema_meta (meta_key TEXT PRIMARY KEY, app_version TEXT);
+        INSERT INTO schema_meta VALUES ('primary', '2026.11.6');
+      `);
+      const beforeAdmission = readStateSchemaVersionMetadata(database);
+      expect(beforeAdmission?.app_version).toBe("2026.11.6");
+      if (content === "present row") {
+        expect(readStateSchemaContentVersionRow(database)?.value_json).toBe("11");
+      } else if (content === "absent row") {
+        expect(readStateSchemaContentVersionRow(database)).toBeUndefined();
+      } else {
+        expect(() => readStateSchemaContentVersionRow(database)).toThrow(/no such table/);
+      }
+      database.exec("UPDATE schema_meta SET app_version = '2026.11.13'");
+      expect(readStateSchemaVersionMetadata(database)?.app_version).toBe("2026.11.13");
+      expect(beforeAdmission?.app_version).toBe("2026.11.6");
+    },
+  );
+
   it.each([
     { marker: undefined, expected: [13, 7, 5] },
     { marker: 11, expected: [13, 11, 11] },
@@ -203,7 +234,7 @@ describe("shared-state content version facts", () => {
         );
         expect(
           observation.queries.filter((sql) => /from "config_machine_state"/iu.test(sql)),
-        ).toEqual([]);
+        ).toHaveLength(1);
       } finally {
         observation.restore();
       }
@@ -374,14 +405,17 @@ describe("shared state schema publication worker", () => {
 
 // Real registered runtime admission; only predecessor bytes and failure I/O are synthetic.
 it.each(["absent", "empty", "populated", "publication failure"] as const)(
-  "migrates shared 39→40 with %s worker custody",
+  "migrates shared 39→42 with %s worker custody",
   async (kind) => {
     const options = { env: { OPENCLAW_STATE_DIR: tempDirs.make("state-v39-provision-") } };
     const pathname = resolveOpenClawStateSqlitePath(options.env);
     mkdirSync(path.dirname(pathname), { recursive: true });
+    let originalMetadata: unknown;
+    let originalContent: unknown;
+    let originalRows: unknown;
     {
       using old = new DatabaseSync(pathname);
-      old.exec(withLegacyWorkerProvisionSource(OPENCLAW_STATE_SCHEMA_SQL));
+      old.exec(getOpenClawStatePredecessorSchema(39));
       old.exec(
         "PRAGMA user_version=39;" +
           "INSERT INTO schema_meta(meta_key,role,schema_version,created_at,updated_at) VALUES('primary','global',39,1,1);",
@@ -402,6 +436,9 @@ it.each(["absent", "empty", "populated", "publication failure"] as const)(
       }
       if (kind === "publication failure") {
         old.exec("CREATE TRIGGER refuse_v40 BEFORE UPDATE ON schema_meta BEGIN SELECT RAISE(ABORT,'synthetic v40 publication failure'); END");
+        originalMetadata = old.prepare("SELECT * FROM schema_meta WHERE meta_key='primary'").get();
+        originalContent = old.prepare("SELECT * FROM config_machine_state WHERE state_key=?").get(CONTENT_VERSION_KEY);
+        originalRows = old.prepare("SELECT * FROM worker_environments ORDER BY environment_id").all();
       }
     }
     await withStateMigrationBackupForTest(options, async () => {
@@ -417,13 +454,24 @@ it.each(["absent", "empty", "populated", "publication failure"] as const)(
     });
     using observed = new DatabaseSync(pathname);
     expect(observed.prepare("PRAGMA user_version").get()).toEqual({
-      user_version: kind === "publication failure" ? 39 : 40,
+      user_version: kind === "publication failure" ? 39 : OPENCLAW_STATE_SCHEMA_VERSION,
     });
     expect(observed.prepare("SELECT schema_version FROM schema_meta WHERE meta_key='primary'").get()).toEqual({
-      schema_version: kind === "publication failure" ? 39 : 40,
+      schema_version: kind === "publication failure" ? 39 : OPENCLAW_STATE_SCHEMA_VERSION,
     });
+    expect(readStateSchemaContentVersion(observed)).toBe(kind === "publication failure" ? 39 : OPENCLAW_STATE_SCHEMA_VERSION);
+    if (kind !== "publication failure") {
+      expect(readStateSchemaMinReader(observed)).toBe(OPENCLAW_STATE_SCHEMA_VERSION);
+    }
     if (kind === "publication failure") {
+      expect(observed.prepare("SELECT * FROM schema_meta WHERE meta_key='primary'").get()).toEqual(originalMetadata);
+      expect(observed.prepare("SELECT * FROM config_machine_state WHERE state_key=?").get(CONTENT_VERSION_KEY)).toEqual(originalContent);
+      expect(observed.prepare("SELECT * FROM worker_environments ORDER BY environment_id").all()).toEqual(originalRows);
+      expect(observed.prepare("SELECT name FROM pragma_table_info('config_machine_state') WHERE name='min_reader'").all()).toEqual([]);
+      expect(observed.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name='skill_workshop_activity'").all()).toEqual([]);
       expect(observed.prepare("SELECT name FROM pragma_table_info('worker_environments') WHERE name='provision_source_json'").all()).toEqual([]);
+      expect(observed.prepare("SELECT name FROM pragma_table_info('operator_approvals') WHERE name='requested_by_profile_id'").all()).toEqual([]);
+      expect(observed.prepare("SELECT name FROM pragma_table_info('worker_session_placements') WHERE name='confirmed_loss_recovery_json'").all()).toEqual([]);
       expect(observed.prepare("SELECT environment_id,lease_id,owner_epoch FROM worker_environments ORDER BY environment_id").all()).toEqual([
         { environment_id: "bootstrap", lease_id: "lease-bootstrap", owner_epoch: 0 },
         { environment_id: "owned", lease_id: "lease-owned", owner_epoch: 2 },
@@ -440,3 +488,83 @@ it.each(["absent", "empty", "populated", "publication failure"] as const)(
     }
   },
 );
+
+it("publishes and clears an explicit state floor in the version writer's transaction", () => {
+  using database = openNodeSqliteDatabase(":memory:");
+  database.exec(extractSqliteTableSchema(OPENCLAW_STATE_SCHEMA_SQL, "config_machine_state"));
+  runSqliteImmediateTransactionSync(database, () =>
+    resolveStateSchemaVersionToPublish(database, 1),
+  );
+  admitSqliteSchema(database);
+  expect(read(database)).toBe(OPENCLAW_STATE_SCHEMA_VERSION);
+  expect(getStateSchemaVersionAdmission(database)?.minReader).toBe(1);
+  const floor = database.prepare("SELECT min_reader FROM config_machine_state WHERE state_key=?");
+  expect(() =>
+    runSqliteImmediateTransactionSync(database, () => {
+      resolveStateSchemaVersionToPublish(database);
+      throw new Error("rollback strict publication");
+    }),
+  ).toThrow("rollback strict publication");
+  expect(floor.get(CONTENT_VERSION_KEY)).toEqual({ min_reader: 1 });
+  runSqliteImmediateTransactionSync(database, () => resolveStateSchemaVersionToPublish(database));
+  expect(floor.get(CONTENT_VERSION_KEY)).toEqual({ min_reader: null });
+  expect(getStateSchemaVersionAdmission(database)?.minReader).toBeUndefined();
+});
+
+describe("shared-state reader floor", () => {
+  it.each([
+    { minReader: OPENCLAW_STATE_SCHEMA_VERSION, admitted: true },
+    { minReader: OPENCLAW_STATE_SCHEMA_VERSION + 1, admitted: false },
+    { minReader: null, admitted: false },
+  ])("opens only when reader T satisfies floor $minReader", async ({ minReader, admitted }) => {
+    const options = { env: { OPENCLAW_STATE_DIR: tempDirs.make("state-reader-floor-") } };
+    const current = openOpenClawStateDatabase(options);
+    const pathname = current.path;
+    await closeOpenClawStateDatabaseAsync();
+    const futureVersion = OPENCLAW_STATE_SCHEMA_VERSION + 1;
+    {
+      using writer = openNodeSqliteDatabase(pathname);
+      writer.exec("BEGIN IMMEDIATE");
+      writer.exec(`
+        ALTER TABLE config_machine_state ADD COLUMN min_reader INTEGER;
+        CREATE TABLE future_state_notes (note TEXT) STRICT;
+        ALTER TABLE audit_events ADD COLUMN future_note TEXT;
+        PRAGMA user_version = ${futureVersion};
+        UPDATE schema_meta SET schema_version = ${futureVersion}, app_version = '2099.1.1'
+          WHERE meta_key = 'primary';
+      `);
+      writer
+        .prepare(
+          `INSERT INTO config_machine_state (state_key, value_json, updated_at_ms, min_reader)
+         VALUES (?, ?, 1, ?) ON CONFLICT(state_key) DO UPDATE
+           SET value_json=excluded.value_json, min_reader=excluded.min_reader`,
+        )
+        .run(CONTENT_VERSION_KEY, String(futureVersion), minReader);
+      writer.exec("COMMIT");
+    }
+    using reader = new DatabaseSync(pathname, { readOnly: true });
+    if (!admitted) {
+      expect(() => assertExistingOpenClawStateRuntimeSchema(reader, pathname)).toThrow(
+        /newer schema version.*Minimum reader schema version/isu,
+      );
+      expect(() => openOpenClawStateDatabase(options)).toThrow(/newer schema version/iu);
+      return;
+    }
+    const before = reader.prepare("SELECT * FROM schema_meta").all();
+    expect(() => assertExistingOpenClawStateRuntimeSchema(reader, pathname)).not.toThrow();
+    const reopened = openOpenClawStateDatabase(options);
+    expect(reopened.db.prepare("PRAGMA user_version").get()).toEqual({
+      user_version: futureVersion,
+    });
+    expect(reopened.db.prepare("SELECT * FROM schema_meta").all()).toEqual(before);
+    expect(
+      reopened.db
+        .prepare("SELECT value_json, min_reader FROM config_machine_state WHERE state_key=?")
+        .get(CONTENT_VERSION_KEY),
+    ).toEqual({
+      value_json: String(futureVersion),
+      min_reader: minReader,
+    });
+    await closeOpenClawStateDatabaseAsync();
+  });
+});

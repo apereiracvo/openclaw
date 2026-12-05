@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { constants, DatabaseSync } from "node:sqlite";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readSqliteSchemaCatalog } from "../../scripts/lib/sqlite-schema-catalog.mts";
 import {
   clearRuntimeConfigSnapshot,
   setRuntimeConfigSnapshot,
@@ -14,12 +15,13 @@ import {
 import { runSessionStartupMigration } from "../config/sessions/startup-migration-runtime.js";
 import * as nodeSqlite from "../infra/node-sqlite.js";
 import { openNodeSqliteDatabase } from "../infra/node-sqlite.js";
-import { assertSqliteSchemaContains } from "../infra/sqlite-schema-contract.test-support.js";
+import { assertSqliteSchemaContains } from "../infra/sqlite-schema-contract.js";
 import { admitSqliteSchema } from "../infra/sqlite-schema-facts.js";
 import { runSqliteImmediateTransactionSync } from "../infra/sqlite-transaction.js";
 import { requireNativeSqliteDatabase } from "../test-utils/native-sqlite.js";
 import { useSessionStoreTempDirs } from "../test-utils/session-state-cleanup.js";
 import { canonicalSessionValidationSchemaSql } from "./openclaw-agent-canonical-validation-schema.js";
+import { OPENCLAW_AGENT_SCHEMA_VERSION } from "./openclaw-agent-db-contract.js";
 import { withAgentDatabaseMaintenanceLease } from "./openclaw-agent-db-maintenance-lease.js";
 import { migrateOpenClawAgentDatabaseForMaintenance } from "./openclaw-agent-db-maintenance.js";
 import { ensureOpenClawAgentDatabaseSchema } from "./openclaw-agent-db-schema.js";
@@ -53,11 +55,26 @@ async function closeAgents() {
   await closeOpenClawAgentDatabasesAsync();
   closeOpenClawAgentDatabasesForTest();
 }
-async function previousDatabase(filename: string) {
+async function previousDatabase(filename: string, version?: 41 | 42 | 43) {
   await closeAgents();
   fs.copyFileSync(filename, `${filename}.previous`);
   fs.renameSync(`${filename}.previous`, filename);
-  return new DatabaseSync(filename);
+  const database = new DatabaseSync(filename);
+  if (version !== undefined) {
+    // These historical stores recorded their reader floor implicitly as the writer version.
+    if (tableHasColumn(database, "schema_meta", "min_reader")) {
+      database.exec("ALTER TABLE schema_meta DROP COLUMN min_reader");
+    }
+    database.exec(`
+      ALTER TABLE session_members DROP COLUMN access;
+      ALTER TABLE session_nodes DROP COLUMN archive_undo_marker;
+      ${version === 41 ? "DROP TABLE agent_tool_usage;" : ""}
+      ${version < 43 && tableExists(database, "session_pending_inputs") ? "ALTER TABLE session_pending_inputs DROP COLUMN end_cause; ALTER TABLE session_pending_inputs DROP COLUMN origin_source_json;" : ""}
+      PRAGMA user_version = ${version};
+      UPDATE schema_meta SET schema_version = ${version} WHERE meta_key = 'primary';
+    `);
+  }
+  return database;
 }
 async function migratePreviousDatabase(
   options: { agentId: string; env: NodeJS.ProcessEnv },
@@ -81,7 +98,7 @@ async function stage(
   await receipt!.settled?.();
   return receipt!;
 }
-const metadataSql = "SELECT schema_version, updated_at FROM schema_meta WHERE meta_key = 'primary'";
+const metadataSql = "SELECT * FROM schema_meta WHERE meta_key = 'primary'";
 
 describe("pending input additive schema", () => {
   it("installs the completion cascade index once through first-use schema facts", () => {
@@ -113,14 +130,7 @@ describe("pending input additive schema", () => {
     };
     await upsertSessionEntryCore(scope, { sessionId: scope.sessionId, updatedAt: 1 });
     const filename = openOpenClawAgentDatabase(options).path;
-    const database = await previousDatabase(filename);
-    database.exec(`
-      ALTER TABLE session_pending_inputs DROP COLUMN end_cause;
-      ALTER TABLE session_pending_inputs DROP COLUMN origin_source_json;
-      ${previousVersion === 41 ? "DROP TABLE agent_tool_usage;" : ""}
-      PRAGMA user_version = ${previousVersion};
-      UPDATE schema_meta SET schema_version = ${previousVersion} WHERE meta_key = 'primary';
-    `);
+    const database = await previousDatabase(filename, previousVersion as 41 | 42);
     const messages = [
       { role: "user", content: "stopped", __openclaw: { pendingInputCancelledByUser: true } },
       { role: "user", content: "dismissed", display: false },
@@ -167,14 +177,15 @@ describe("pending input additive schema", () => {
     database.close();
     await migratePreviousDatabase(options, filename);
     const admitted = openOpenClawAgentDatabase(options).db;
-    expect(admitted.prepare("PRAGMA user_version").get()).toEqual({ user_version: 43 });
+    expect(admitted.prepare("PRAGMA user_version").get()).toEqual({ user_version: OPENCLAW_AGENT_SCHEMA_VERSION });
     expectRows(admitted, "SELECT * FROM agent_tool_usage", []);
     expectRows(admitted,
       "SELECT input_id, session_key, session_id, idempotency_key, run_id, request_hash, message_json, lifecycle_generation, state, accepted_at FROM session_pending_inputs ORDER BY seq",
       originalEnvelope,
     );
+    expectRow(admitted, "SELECT min_reader FROM schema_meta WHERE meta_key = 'primary'", { min_reader: 45 });
     expectRow(admitted, "SELECT schema_version FROM schema_meta WHERE meta_key = 'primary'", {
-      schema_version: 43,
+      schema_version: OPENCLAW_AGENT_SCHEMA_VERSION,
     });
     expect(
       admitted
@@ -212,24 +223,21 @@ describe("pending input additive schema", () => {
     const options = fixture();
     const filename = openOpenClawAgentDatabase(options).path;
     {
-      using old = await previousDatabase(filename);
-      old.exec(`
-        DROP TABLE session_pending_inputs;
-        ${previousVersion === 41 ? "DROP TABLE agent_tool_usage;" : ""}
-        PRAGMA user_version = ${previousVersion};
-        UPDATE schema_meta SET schema_version = ${previousVersion} WHERE meta_key = 'primary';
-      `);
+      using old = await previousDatabase(filename, previousVersion as 41 | 42);
+      old.exec("DROP TABLE session_pending_inputs");
     }
     await migratePreviousDatabase(options, filename);
     const admitted = openOpenClawAgentDatabase(options).db;
-    expect(admitted.prepare("PRAGMA user_version").get()).toEqual({ user_version: 43 });
+    expect(admitted.prepare("PRAGMA user_version").get()).toEqual({
+      user_version: OPENCLAW_AGENT_SCHEMA_VERSION,
+    });
     expectRow(admitted, "SELECT schema_version FROM schema_meta WHERE meta_key = 'primary'", {
-      schema_version: 43,
+      schema_version: OPENCLAW_AGENT_SCHEMA_VERSION,
     });
     expect(tableExists(admitted, "session_pending_inputs")).toBe(false);
   });
 
-  it("rolls back the registered 41→43 migration when schema publication refuses", async () => {
+  it("rolls back the registered 41→46 migration when schema publication refuses", async () => {
     const options = fixture();
     const sessionKey = "agent:main:publication-refusal";
     const sessionId = "publication-refusal-session";
@@ -238,13 +246,7 @@ describe("pending input additive schema", () => {
     let originalEnvelope = "";
     let originalMetadata = "";
     {
-      using old = await previousDatabase(filename);
-      old.exec(
-        "DROP TABLE agent_tool_usage;" +
-        "ALTER TABLE session_pending_inputs DROP COLUMN end_cause;" +
-        "ALTER TABLE session_pending_inputs DROP COLUMN origin_source_json;" +
-        "PRAGMA user_version=41; UPDATE schema_meta SET schema_version=41 WHERE meta_key='primary';",
-      );
+      using old = await previousDatabase(filename, 41);
       old.prepare(
         `INSERT INTO session_pending_inputs
         (input_id, session_key, session_id, idempotency_key, run_id, request_hash,
@@ -282,7 +284,7 @@ describe("pending input additive schema", () => {
           if (action === constants.SQLITE_CREATE_TABLE && name === "agent_tool_usage") {
             toolUsageCreations += 1;
           }
-          if (action === constants.SQLITE_PRAGMA && name === "user_version" && argument === "43") {
+          if (action === constants.SQLITE_PRAGMA && name === "user_version" && argument === String(OPENCLAW_AGENT_SCHEMA_VERSION)) {
             versionPublications += 1;
           }
           if (
@@ -313,6 +315,9 @@ describe("pending input additive schema", () => {
     expect(tableExists(observed, "agent_tool_usage")).toBe(false);
     expect(tableHasColumn(observed, "session_pending_inputs", "end_cause")).toBe(false);
     expect(tableHasColumn(observed, "session_pending_inputs", "origin_source_json")).toBe(false);
+    expect(tableHasColumn(observed, "session_members", "access")).toBe(false);
+    expect(tableHasColumn(observed, "session_nodes", "archive_undo_marker")).toBe(false);
+    expect(tableHasColumn(observed, "schema_meta", "min_reader")).toBe(false);
     expectRow(observed, "SELECT schema_version FROM schema_meta WHERE meta_key='primary'", { schema_version: 41 });
     expect(
       JSON.stringify(observed.prepare("SELECT * FROM session_pending_inputs ORDER BY seq").all()),
@@ -320,6 +325,34 @@ describe("pending input additive schema", () => {
     expect(
       JSON.stringify(observed.prepare("SELECT * FROM schema_meta WHERE meta_key='primary'").get()),
     ).toBe(originalMetadata);
+  });
+
+  it("migrates a version 43 store without checking undeclared relations", async () => {
+    const options = fixture();
+    const filename = openOpenClawAgentDatabase(options).path;
+    {
+      using old = await previousDatabase(filename, 43);
+      old.exec(`
+        PRAGMA foreign_keys = OFF;
+        INSERT INTO board_tabs (session_key, tab_id, title, position, created_by, revision)
+        VALUES ('agent:main:missing', 'tab', 'Orphan', 0, 'user', 0);
+      `);
+    }
+    const prepare = vi.spyOn(DatabaseSync.prototype, "prepare");
+    try {
+      await migratePreviousDatabase(options, filename);
+      // The step owns only its declared tables; the next start's whole-file check finds the orphan.
+      expect(prepare.mock.calls.map(([sql]) => sql)).not.toContainEqual(
+        expect.stringMatching(/^PRAGMA (?:quick_check|foreign_key_check);?$/u),
+      );
+    } finally {
+      prepare.mockRestore();
+    }
+    const admitted = openOpenClawAgentDatabase(options).db;
+    expect(admitted.prepare("PRAGMA user_version").get()).toEqual({
+      user_version: OPENCLAW_AGENT_SCHEMA_VERSION,
+    });
+    expectRow(admitted, "SELECT min_reader FROM schema_meta WHERE meta_key = 'primary'", { min_reader: 43 });
   });
 
   beforeEach(() => {
@@ -341,6 +374,7 @@ describe("pending input additive schema", () => {
     const filename = openOpenClawAgentDatabase(options).path;
     const previous = await previousDatabase(filename);
     previous.exec("DROP TABLE session_pending_inputs");
+    const previousSchema = readSqliteSchemaCatalog(previous);
     const version = previous.prepare("PRAGMA user_version").get();
     const metadata = readRow(previous, metadataSql);
     previous.close();
@@ -357,11 +391,7 @@ describe("pending input additive schema", () => {
     const accepted = readRow(candidate.db, acceptedSql);
     await closeAgents();
     const older = new DatabaseSync(filename);
-    const previousSql = OPENCLAW_AGENT_SCHEMA_SQL.slice(
-      0,
-      OPENCLAW_AGENT_SCHEMA_SQL.indexOf("CREATE TABLE IF NOT EXISTS session_pending_inputs ("),
-    );
-    assertSqliteSchemaContains(older, filename, previousSql);
+    assertSqliteSchemaContains(older, filename, previousSchema);
     older
       .prepare("UPDATE schema_meta SET updated_at = updated_at WHERE meta_key = 'primary'")
       .run();
@@ -521,13 +551,7 @@ describe("pending input additive schema", () => {
     const filename = openOpenClawAgentDatabase(options).path;
     const legacyMessage = JSON.stringify({ ...sourceTurn, ...marker });
     {
-      using old = await previousDatabase(filename);
-      old.exec(`
-        ALTER TABLE session_pending_inputs DROP COLUMN end_cause;
-        ALTER TABLE session_pending_inputs DROP COLUMN origin_source_json;
-        PRAGMA user_version = 42;
-        UPDATE schema_meta SET schema_version = 42 WHERE meta_key = 'primary';
-      `);
+      using old = await previousDatabase(filename, 42);
       old
         .prepare("UPDATE session_pending_inputs SET message_json = ? WHERE input_id = ?")
         .run(legacyMessage, first.inputId);

@@ -95,16 +95,25 @@ function createLegacyStateDatabase(values: typeof validIndex) {
 }
 
 it.each(
-  (["runtime open", "doctor repair"] as const).flatMap((migrationPath) => [
-    [migrationPath, "install_records_json", "[]"] as const,
-    [migrationPath, "install_records_json", "{"] as const,
-    [migrationPath, "plugins_json", "{}"] as const,
-    [migrationPath, "diagnostics_json", "{"] as const,
-  ]),
+  (["runtime open", "doctor repair"] as const).flatMap((migrationPath) =>
+    Array.from({ length: 8 }, (_, mask) => mask).flatMap((mask) =>
+      (mask === 0 ? ["none"] : ["syntax", "shape"]).map((corruption) => ({
+        migrationPath,
+        mask,
+        corruption,
+      })),
+    ),
+  ),
 )(
-  "preserves an invalid plugin-index row during captured v13 %s when %s is invalid (%s)",
-  async (migrationPath, column, value) => {
-    const values = { ...validIndex, [column]: value };
+  "preserves plugin-index data during captured v13 $migrationPath (mask $mask, $corruption)",
+  async ({ migrationPath, mask, corruption }) => {
+    const values = { ...validIndex };
+    const columns = ["install_records_json", "plugins_json", "diagnostics_json"] as const;
+    for (const [bit, column] of columns.entries()) {
+      if (mask & (1 << bit)) {
+        values[column] = corruption === "syntax" ? "{" : bit === 0 ? "[]" : "{}";
+      }
+    }
     const { legacy, options, original } = createLegacyStateDatabase(values);
     legacy.close();
 
@@ -120,25 +129,28 @@ it.each(
     ).toBeUndefined();
     const quarantine =
       "SELECT payload_json FROM diagnostic_events WHERE scope = 'plugins.installedIndex.quarantine'";
-    const preserved = readRow(db, quarantine);
-    expect(preserved).toBeDefined();
-    expect(JSON.parse(String(preserved?.payload_json))).toMatchObject({
-      level: "warn",
-      message: expect.stringContaining("openclaw doctor --fix"),
-      raw: original,
-    });
+    const preserved = readRows(db, quarantine);
+    expect(preserved).toHaveLength(mask === 0 ? 0 : 1);
+    if (mask !== 0) {
+      expect(JSON.parse(String(preserved[0]?.payload_json))).toMatchObject({
+        level: "warn",
+        message: expect.stringContaining("openclaw doctor --fix"),
+        raw: original,
+      });
+    }
     const folded = readConfigMachineState<{ index: { installRecords: unknown } }>(
       "plugins.installedIndex",
       options,
     );
     expect(folded?.index.installRecords).toEqual(
-      column === "install_records_json" ? null : JSON.parse(values.install_records_json),
+      mask & 1 ? null : JSON.parse(validIndex.install_records_json),
     );
     expectRow(db, "PRAGMA integrity_check", { integrity_check: "ok" });
-    closeOpenClawStateDatabaseForTest();
+    await closeOpenClawStateDatabaseAsync();
     const reopened = openOpenClawStateDatabase(options).db;
     expectVersion(reopened);
-    expectRows(reopened, quarantine, [preserved]);
+    expectRows(reopened, quarantine, preserved);
+    expect(readConfigMachineState("plugins.installedIndex", options)).toEqual(folded);
   },
 );
 
@@ -187,7 +199,10 @@ it("repairs fractional trace timestamps while captured doctor migration advances
   const flexibleCreateSql = strictCreateSql.replace(/\s+STRICT$/u, "");
   expect(flexibleCreateSql).not.toBe(strictCreateSql);
   // The synthetic pre-STRICT database predates this placement index.
-  legacy.exec("DROP INDEX idx_worker_session_placements_environment;");
+  legacy.exec(`
+    ALTER TABLE worker_session_placements DROP COLUMN confirmed_loss_recovery_json;
+    DROP INDEX idx_worker_session_placements_environment;
+  `);
   legacy.exec(`
       DROP INDEX idx_gateway_restart_handoff_expiry;
       ALTER TABLE gateway_restart_handoff RENAME TO gateway_restart_handoff_strict;
@@ -424,8 +439,8 @@ function expectNewerSchema(message: string) {
 
 it.each([
   [
-    "current shared40 schema",
-    "PRAGMA user_version = 40;",
+    "current shared schema",
+    `PRAGMA user_version = ${OPENCLAW_STATE_SCHEMA_VERSION};`,
     { status: "exact", requiresWrite: false },
   ],
   [
@@ -610,7 +625,7 @@ it.each([33, 34])(
   },
 );
 
-// D supplies exact built export mappings. No hashed chunk name or copied old-reader code is guessed.
+// The installed build supplies exact export mappings; do not guess hashed chunk names.
 const olderD = {
   root: process.env.OPENCLAW_QA_INSTALLED_D_ROOT,
   stateModule: process.env.OPENCLAW_QA_INSTALLED_D_STATE_PREFLIGHT_MODULE,
@@ -621,10 +636,10 @@ const olderD = {
   candidate: process.env.OPENCLAW_QA_BUILT_CANDIDATE_ROOT,
 };
 it.skipIf(!olderD.stateModule && !olderD.agentModule)(
-  "actual installed D refuses candidate-owned schema40/43 copies without changing either family (opt-in)",
+  "actual installed baseline preflights candidate-owned database copies without changing either family (opt-in)",
   async () => {
     for (const [name, value] of Object.entries(olderD)) {
-      expect(value, "Missing D handoff input: " + name).toBeTruthy();
+      expect(value, "Missing baseline/build input: " + name).toBeTruthy();
     }
     const installedRoot = fs.realpathSync(olderD.root!);
     const candidateRoot = fs.realpathSync(olderD.candidate!);
@@ -638,31 +653,39 @@ it.skipIf(!olderD.stateModule && !olderD.agentModule)(
     }
     const installed = JSON.parse(fs.readFileSync(path.join(installedRoot, "package.json"), "utf8"));
     const candidate = JSON.parse(fs.readFileSync(path.join(candidateRoot, "package.json"), "utf8"));
-    expect(installed.version).toBe("2026.11.1");
-    expect(installed.openclaw.schemaVersions).toEqual({ state: 39, agent: 41 });
-    expect(candidate.openclaw.schemaVersions).toEqual({ state: 40, agent: 43 });
-    expect([OPENCLAW_STATE_SCHEMA_VERSION, OPENCLAW_AGENT_SCHEMA_VERSION]).toEqual([40, 43]);
+    expect(installed.version).toBe("2026.11.8");
+    expect(installed.openclaw.schemaVersions).toEqual({ state: 41, agent: 43 });
+    expect(candidate.version).toBe("2026.12.3");
+    expect(candidate.openclaw.schemaVersions).toEqual({ state: 42, agent: 46 });
+    expect([OPENCLAW_STATE_SCHEMA_VERSION, OPENCLAW_AGENT_SCHEMA_VERSION]).toEqual([42, 46]);
     expect(candidate.openclaw.updateAdmissionProtocol).toBe(1);
     expect(["index.js", "index.mjs", "entry.js", "entry.mjs"].some((name) =>
       fs.existsSync(path.join(candidateRoot, "dist", name)),
     ), "D must supply the normal completed build, not a source/emitter substitute").toBe(true);
-    const stateDir = tempDirs.make("older-D-candidate-copies-");
+    const stateDir = tempDirs.make("baseline-candidate-copies-");
     const env = { OPENCLAW_STATE_DIR: stateDir };
     const statePath = openOpenClawStateDatabase({ env }).path;
     const agentPath = openOpenClawAgentDatabase({ env, agentId: "main" }).path;
     await closeOpenClawAgentDatabasesAsync();
     await closeOpenClawStateDatabaseAsync();
     const files = [statePath, agentPath].map((source, index) => {
-      const copy = path.join(stateDir, index === 0 ? "shared40.sqlite" : "agent43.sqlite");
+      const copy = path.join(stateDir, index === 0 ? "shared.sqlite" : "agent.sqlite");
       fs.copyFileSync(source, copy);
       using witness = openRawDatabase(copy);
-      expectRow(witness, "PRAGMA user_version", { user_version: index === 0 ? 40 : 43 });
+      const version = index === 0 ? OPENCLAW_STATE_SCHEMA_VERSION : OPENCLAW_AGENT_SCHEMA_VERSION;
+      expectRow(witness, "PRAGMA user_version", { user_version: version });
+      expectRow(witness, "SELECT schema_version FROM schema_meta WHERE meta_key = 'primary'", {
+        schema_version: version,
+      });
+      if (index === 1) {
+        expectRow(witness, "SELECT min_reader FROM schema_meta WHERE meta_key = 'primary'", { min_reader: 45 });
+      }
       expectRow(witness, "PRAGMA integrity_check", { integrity_check: "ok" });
       return fs.realpathSync(copy);
     });
-    const before = files.map(snapshotSourceFamily);
     const home = path.join(stateDir, "home");
     fs.mkdirSync(home);
+    const before = files.map(snapshotSourceFamily);
     const result = JSON.parse(execFileSync(olderD.node!, [
       "--input-type=module", "--eval",
       `
@@ -673,7 +696,7 @@ it.skipIf(!olderD.stateModule && !olderD.agentModule)(
         const agentModule = await import(pathToFileURL(input.agentModule).href);
         if (typeof stateModule[input.stateExport] !== 'function' ||
             typeof agentModule[input.agentExport] !== 'function') {
-          throw new Error('D handoff does not expose the exact existing copied-file preflight APIs');
+          throw new Error('Baseline build does not expose the exact copied-file preflight APIs');
         }
         const state = await stateModule[input.stateExport](input.files[0]);
         const agent = await agentModule[input.agentExport](input.files[1], 'main');
@@ -695,12 +718,13 @@ it.skipIf(!olderD.stateModule && !olderD.agentModule)(
       timeout: 30_000,
       maxBuffer: 1024 * 1024,
     }));
-    expect(result.state).toMatchObject({ targetVersion: 39, foundVersion: 40,
+    // Baseline preflight rejects a newer writer version before considering reader floors.
+    expect(result.state).toMatchObject({ targetVersion: 41, foundVersion: 42,
       status: "incompatible", requiresWrite: false });
-    expect(result.agent).toMatchObject({ targetVersion: 41, foundVersion: 43,
+    expect(result.agent).toMatchObject({ targetVersion: 43, foundVersion: 46,
       status: "incompatible", requiresWrite: false });
     expectNewerSchema(result.state.reason ?? "");
-    expect(result.agent.reason).toMatch(/newer|version 43/i);
+    expect(result.agent.reason).toMatch(/newer|version 46/i);
     expect(result.agent.reason).not.toMatch(/integrity_check failed|sidecars|unavailable/i);
     files.forEach((file, index) => deepStrictEqual(snapshotSourceFamily(file), before[index]));
   },
